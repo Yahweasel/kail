@@ -31,11 +31,17 @@ const lf: any = localforage.createInstance({
 let maxConversationId = -1;
 
 /**
- * All current conversations.
+ * All current conversation names.
  */
-export const conversations: Record<number, iface.Conversation> = await (async () => {
+export const conversationNames: Record<number, string | null> =
+await (async () => {
+    const cvn = <Record<number, string | null>> await lf.getItem("conversationNames");
+    if (cvn)
+        return cvn;
+
+    // No record of conversation names; maybe old-style conversations array
     const cv = <number[] | null> await lf.getItem("conversations");
-    const ret = <Record<number, iface.Conversation>> Object.create(null);
+    const ret = <Record<number, string | null>> Object.create(null);
     if (!cv) return ret;
     for (const id of cv) {
         const cvi = <iface.Conversation> await lf.getItem(`conv${id}`);
@@ -43,10 +49,48 @@ export const conversations: Record<number, iface.Conversation> = await (async ()
         cvi.id = id;
         if (id > maxConversationId)
             maxConversationId = id;
-        ret[id] = cvi;
+        ret[id] = cvi.name || null;
     }
+
+    await lf.setItem("conversationNames", ret);
+
     return ret;
 })();
+
+/**
+ * The cache of conversations that are actually loaded.
+ */
+const conversationCache: Record<number, iface.Conversation> = Object.create(null);
+
+/**
+ * Get a conversation by id.
+ */
+export async function getConversation(
+    id: number
+): Promise<iface.Conversation | null> {
+    if (id in conversationCache)
+        return conversationCache[id];
+
+    if (!(id in conversationNames))
+        return null;
+
+    return lf.getItem(`conv${id}`);
+}
+
+/**
+ * Set the name of a conversation.
+ */
+export async function setConversationName(
+    conv: iface.Conversation, name: string | null
+): Promise<void> {
+    if (name) {
+        conv.name = name;
+        conversationNames[conv.id] = name;
+    } else {
+        delete conv.name;
+        conversationNames[conv.id] = null;
+    }
+}
 
 interface ConversationButton {
     box: HTMLElement;
@@ -63,10 +107,11 @@ export const conversationButtons: Record<number, ConversationButton> =
 
 /**
  * Create a chat list box element for a conversation.
- * @param conv  Conversation to create a box for
+ * @param id  ID of the conversation to push
+ * @param name  Name of the conversation to push
  * @returns Object containing the box element and its sub-elements
  */
-function chatListBox(conv: iface.Conversation): ConversationButton {
+function chatListBox(id: number, name: string | null): ConversationButton {
     const box = dce("div");
     box.className = "chat-item";
     box.innerHTML = `
@@ -85,20 +130,30 @@ function chatListBox(conv: iface.Conversation): ConversationButton {
     else
         ui.chatList.appendChild(box);
 
-    box.onclick = () => {
+    box.onclick = async () => {
         for (const chat of ui.chatList.children)
             chat.classList.remove("active");
         box.classList.add("active");
-        ui.setCurrentConversation(conv);
-        ui.setCursor(null);
+        ui.setCurrentConversation({
+            id: -1,
+            name: "Loading...",
+            messages: []
+        });
+        const conv = await getConversation(id)
+        if (conv) {
+            ui.setCurrentConversation(conv);
+            ui.setCursor(null);
+        } else
+            newConversation();
     };
 
     const title = <HTMLElement> box.children[1];
-    title.innerText = title.title = conv.name || (conv.id + "");
+    title.innerText = title.title = name || (id + "");
 
     const dl = <HTMLElement> box.children[2].children[0];
-    dl.onclick = () => {
-        const fn = `${conv.id}.json`;
+    dl.onclick = async () => {
+        const fn = `${id}.json`;
+        const conv = await getConversation(id);
         const file = new File([
             JSON.stringify(conv, null, 2)
         ], fn, {
@@ -114,7 +169,7 @@ function chatListBox(conv: iface.Conversation): ConversationButton {
 
     const del = <HTMLElement> box.children[2].children[1];
     del.onclick = ev => {
-        const yes = confirm(`Are you sure? “${conv.name || conv.id}” will be deleted and cannot be recovered unless you've backed it up.`);
+        const yes = confirm(`Are you sure? “${name || id}” will be deleted and cannot be recovered unless you've backed it up.`);
         if (!yes)
             return;
 
@@ -122,12 +177,12 @@ function chatListBox(conv: iface.Conversation): ConversationButton {
 
         // Remove the conversation
         box.remove();
-        delete conversations[conv.id]
-        delete conversationButtons[conv.id];
-        lf.removeItem(`conv${conv.id}`);
+        delete conversationNames[id]
+        delete conversationButtons[id];
+        lf.removeItem(`conv${id}`);
 
         // And clear the UI if it's current
-        if (ui.currentConversation === conv)
+        if (ui.currentConversation && ui.currentConversation.id === id)
             newConversation();
     };
 
@@ -137,31 +192,40 @@ function chatListBox(conv: iface.Conversation): ConversationButton {
         dl,
         del
     };
-    conversationButtons[conv.id] = ret;
+    conversationButtons[id] = ret;
     return ret;
 }
 
 /**
  * Push a conversation to the conversation list.
- * @param conv  Conversation to push
+ * @param id  ID of the conversation to push
+ * @param name  Name of the conversation to push
  */
-export async function convListPush(conv: iface.Conversation) {
-    return chatListBox(conv);
+export async function convListPush(id: number, name: string | null) {
+    return chatListBox(id, name);
 }
 
-for (const convId in conversations)
-    await convListPush(conversations[convId]);
+for (const convId in conversationNames)
+    await convListPush(+convId, conversationNames[convId]);
 
 // Watch for conversation names to change
 events.events.addEventListener("conversation.name", (ev: any) => {
     const conv: iface.Conversation = ev.detail.conv;
-    const name = conv.name || (conv.id + "");
+    const name = conv.name || null;
+    if (!name)
+        delete conv.name;
+    const dispName = name || (conv.id + "");
     const btn = conversationButtons[conv.id];
     if (btn)
-        btn.title.innerText = btn.title.title = name;
+        btn.title.innerText = btn.title.title = dispName;
 
     if (conv === ui.currentConversation)
-        ui.currentChatTitle.innerText = name;
+        ui.currentChatTitle.innerText = dispName;
+
+    conversationNames[conv.id] = name;
+    const ids = Object.keys(conversationNames).map(x => +x);
+    lf.setItem("conversations", ids);
+    lf.setItem("conversationNames", conversationNames);
 });
 
 /**
@@ -193,18 +257,19 @@ export async function convPush(conv: iface.Conversation, msg: iface.Message | nu
 
     if (conv.id < 0) {
         conv.id = ++maxConversationId;
-        conversations[conv.id] = conv;
+        conversationNames[conv.id] = conv.name || null;
 
         if (ui.currentConversation === conv)
             ui.currentChatTitle.innerText = conv.name || (conv.id+"");
 
-        const btn = await convListPush(conv);
+        const btn = await convListPush(conv.id, conv.name || null);
         for (const chat of ui.chatList.children)
             chat.classList.remove("active");
         btn.box.classList.add("active");
 
-        const ids = Object.keys(conversations).map(x => +x);
+        const ids = Object.keys(conversationNames).map(x => +x);
         await lf.setItem("conversations", ids);
+        await lf.setItem("conversationNames", conversationNames);
     }
     await lf.setItem(`conv${conv.id}`, conv);
 }

@@ -16,6 +16,7 @@
 
 import * as chats from "./chats";
 import { dce } from "./dom";
+import * as events from "./events";
 import * as iface from "./iface";
 import * as proc from "./proc";
 import "./public";
@@ -472,6 +473,7 @@ async function completeAssistant(conv: iface.Conversation) {
                  * cannot be forced to call a tool. Use a default name and move
                  * on. */
                 conv.name = conv.name || "Untitled chat";
+                events.dispatch("conversation.name", {conv});
                 msg.role = "tool"; // So that it will still complete
                 msg.kail_hidden = true;
             }

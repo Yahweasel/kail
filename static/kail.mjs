@@ -2272,9 +2272,13 @@ const lf = localforage.createInstance({
 });
 let maxConversationId = -1;
 /**
- * All current conversations.
+ * All current conversation names.
  */
-const conversations = await (async () => {
+const conversationNames = await (async () => {
+    const cvn = await lf.getItem("conversationNames");
+    if (cvn)
+        return cvn;
+    // No record of conversation names; maybe old-style conversations array
     const cv = await lf.getItem("conversations");
     const ret = Object.create(null);
     if (!cv)
@@ -2286,20 +2290,36 @@ const conversations = await (async () => {
         cvi.id = id;
         if (id > maxConversationId)
             maxConversationId = id;
-        ret[id] = cvi;
+        ret[id] = cvi.name || null;
     }
+    await lf.setItem("conversationNames", ret);
     return ret;
 })();
+/**
+ * The cache of conversations that are actually loaded.
+ */
+const conversationCache = Object.create(null);
+/**
+ * Get a conversation by id.
+ */
+async function getConversation(id) {
+    if (id in conversationCache)
+        return conversationCache[id];
+    if (!(id in conversationNames))
+        return null;
+    return lf.getItem(`conv${id}`);
+}
 /**
  * The buttons in the chat list for each conversation.
  */
 const conversationButtons = Object.create(null);
 /**
  * Create a chat list box element for a conversation.
- * @param conv  Conversation to create a box for
+ * @param id  ID of the conversation to push
+ * @param name  Name of the conversation to push
  * @returns Object containing the box element and its sub-elements
  */
-function chatListBox(conv) {
+function chatListBox(id, name) {
     const box = dce("div");
     box.className = "chat-item";
     box.innerHTML = `
@@ -2317,18 +2337,29 @@ function chatListBox(conv) {
         chatList.insertBefore(box, chatList.children[0]);
     else
         chatList.appendChild(box);
-    box.onclick = () => {
+    box.onclick = async () => {
         for (const chat of chatList.children)
             chat.classList.remove("active");
         box.classList.add("active");
-        setCurrentConversation(conv);
-        setCursor(null);
+        setCurrentConversation({
+            id: -1,
+            name: "Loading...",
+            messages: []
+        });
+        const conv = await getConversation(id);
+        if (conv) {
+            setCurrentConversation(conv);
+            setCursor(null);
+        }
+        else
+            newConversation();
     };
     const title = box.children[1];
-    title.innerText = title.title = conv.name || (conv.id + "");
+    title.innerText = title.title = name || (id + "");
     const dl = box.children[2].children[0];
-    dl.onclick = () => {
-        const fn = `${conv.id}.json`;
+    dl.onclick = async () => {
+        const fn = `${id}.json`;
+        const conv = await getConversation(id);
         const file = new File([
             JSON.stringify(conv, null, 2)
         ], fn, {
@@ -2343,17 +2374,17 @@ function chatListBox(conv) {
     };
     const del = box.children[2].children[1];
     del.onclick = ev => {
-        const yes = confirm(`Are you sure? “${conv.name || conv.id}” will be deleted and cannot be recovered unless you've backed it up.`);
+        const yes = confirm(`Are you sure? “${name || id}” will be deleted and cannot be recovered unless you've backed it up.`);
         if (!yes)
             return;
         ev.stopPropagation();
         // Remove the conversation
         box.remove();
-        delete conversations[conv.id];
-        delete conversationButtons[conv.id];
-        lf.removeItem(`conv${conv.id}`);
+        delete conversationNames[id];
+        delete conversationButtons[id];
+        lf.removeItem(`conv${id}`);
         // And clear the UI if it's current
-        if (currentConversation === conv)
+        if (currentConversation && currentConversation.id === id)
             newConversation();
     };
     const ret = {
@@ -2362,27 +2393,35 @@ function chatListBox(conv) {
         dl,
         del
     };
-    conversationButtons[conv.id] = ret;
+    conversationButtons[id] = ret;
     return ret;
 }
 /**
  * Push a conversation to the conversation list.
- * @param conv  Conversation to push
+ * @param id  ID of the conversation to push
+ * @param name  Name of the conversation to push
  */
-async function convListPush(conv) {
-    return chatListBox(conv);
+async function convListPush(id, name) {
+    return chatListBox(id, name);
 }
-for (const convId in conversations)
-    await convListPush(conversations[convId]);
+for (const convId in conversationNames)
+    await convListPush(+convId, conversationNames[convId]);
 // Watch for conversation names to change
 events.addEventListener("conversation.name", (ev) => {
     const conv = ev.detail.conv;
-    const name = conv.name || (conv.id + "");
+    const name = conv.name || null;
+    if (!name)
+        delete conv.name;
+    const dispName = name || (conv.id + "");
     const btn = conversationButtons[conv.id];
     if (btn)
-        btn.title.innerText = btn.title.title = name;
+        btn.title.innerText = btn.title.title = dispName;
     if (conv === currentConversation)
-        currentChatTitle.innerText = name;
+        currentChatTitle.innerText = dispName;
+    conversationNames[conv.id] = name;
+    const ids = Object.keys(conversationNames).map(x => +x);
+    lf.setItem("conversations", ids);
+    lf.setItem("conversationNames", conversationNames);
 });
 /**
  * Start a new conversation. Does *not* add it to any lists, as it doesn't
@@ -2410,15 +2449,16 @@ async function convPush(conv, msg) {
         conv.messages.push(msg);
     if (conv.id < 0) {
         conv.id = ++maxConversationId;
-        conversations[conv.id] = conv;
+        conversationNames[conv.id] = conv.name || null;
         if (currentConversation === conv)
             currentChatTitle.innerText = conv.name || (conv.id + "");
-        const btn = await convListPush(conv);
+        const btn = await convListPush(conv.id, conv.name || null);
         for (const chat of chatList.children)
             chat.classList.remove("active");
         btn.box.classList.add("active");
-        const ids = Object.keys(conversations).map(x => +x);
+        const ids = Object.keys(conversationNames).map(x => +x);
         await lf.setItem("conversations", ids);
+        await lf.setItem("conversationNames", conversationNames);
     }
     await lf.setItem(`conv${conv.id}`, conv);
 }
@@ -3123,6 +3163,7 @@ async function completeAssistant(conv) {
                  * cannot be forced to call a tool. Use a default name and move
                  * on. */
                 conv.name = conv.name || "Untitled chat";
+                dispatch("conversation.name", { conv });
                 msg.role = "tool"; // So that it will still complete
                 msg.kail_hidden = true;
             }
