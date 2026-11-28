@@ -140,10 +140,17 @@ async function mcpTool(req: http.IncomingMessage, res: http.ServerResponse) {
     }
 
     // Make the call
-    const toolRes = await server.client.callTool({
-        name: urlParts[2],
-        arguments: arg
-    });
+    let toolRes;
+    try {
+        toolRes = await server.client.callTool({
+            name: urlParts[2],
+            arguments: arg
+        });
+    } catch (ex: any) {
+        res.writeHead(500, {"content-type": "application/json"});
+        res.end(JSON.stringify(ex.toString()));
+        return;
+    }
 
     // And return the result
     res.writeHead(200, {"content-type": "application/json"});
