@@ -107,11 +107,11 @@ export async function complete(conv: iface.Conversation) {
                 }
                 ui.stop(null);
 
-                /* MCP is allowed to send images in an alt format that we
-                 * don't/can't support. */
+                /* MCP is allowed to send some alt formats that we don't/can't
+                 * support. */
                 if (msg.content instanceof Array) {
-                    for (const partT of msg.content) {
-                        const part = <any> partT;
+                    for (let pi = 0; pi < msg.content.length; pi++) {
+                        const part = <any> msg.content[pi];
                         if (part.type === "image") {
                             part.type = "image_url";
                             part.image_url = {
@@ -119,6 +119,19 @@ export async function complete(conv: iface.Conversation) {
                             };
                             delete part.mimeType;
                             delete part.data;
+
+                        } else if (part.type === "audio") {
+                            part.type = "input_audio";
+                            part.input_audio = {
+                                url: `data:${part.mimeType};base64,${part.data}`
+                            };
+                            delete part.mimeType;
+                            delete part.data;
+
+                        } else if (part.type === "resource_link") {
+                            msg.content.splice(pi, 1);
+                            pi--;
+
                         }
                     }
                 }
