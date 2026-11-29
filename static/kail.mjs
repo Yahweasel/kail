@@ -2276,8 +2276,13 @@ let maxConversationId = -1;
  */
 const conversationNames = await (async () => {
     const cvn = await lf.getItem("conversationNames");
-    if (cvn)
+    if (cvn) {
+        for (const id in cvn) {
+            if (+id > maxConversationId)
+                maxConversationId = +id;
+        }
         return cvn;
+    }
     // No record of conversation names; maybe old-style conversations array
     const cv = await lf.getItem("conversations");
     const ret = Object.create(null);

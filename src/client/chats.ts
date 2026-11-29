@@ -36,8 +36,13 @@ let maxConversationId = -1;
 export const conversationNames: Record<number, string | null> =
 await (async () => {
     const cvn = <Record<number, string | null>> await lf.getItem("conversationNames");
-    if (cvn)
+    if (cvn) {
+        for (const id in cvn) {
+            if (+id > maxConversationId)
+                maxConversationId = +id;
+        }
         return cvn;
+    }
 
     // No record of conversation names; maybe old-style conversations array
     const cv = <number[] | null> await lf.getItem("conversations");
