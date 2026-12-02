@@ -71,7 +71,12 @@ for (const name in config.mcpServers||{}) {
         } else {
             throw new Error("Unsupported MCP configuration");
         }
-        await client.connect(transport);
+        await client.connect(
+            transport,
+            {
+                timeout: 300000
+            }
+        );
 
         const res = await client.listTools();
         const tools: Record<string, typeof res.tools[0]> = Object.create(null);
@@ -142,10 +147,16 @@ async function mcpTool(req: http.IncomingMessage, res: http.ServerResponse) {
     // Make the call
     let toolRes;
     try {
-        toolRes = await server.client.callTool({
-            name: urlParts[2],
-            arguments: arg
-        });
+        toolRes = await server.client.callTool(
+            {
+                name: urlParts[2],
+                arguments: arg
+            },
+            void 0,
+            {
+                timeout: 300000
+            }
+        );
     } catch (ex: any) {
         res.writeHead(500, {"content-type": "application/json"});
         res.end(JSON.stringify(ex.toString()));
