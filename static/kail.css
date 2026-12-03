@@ -154,6 +154,14 @@ a:visited {
 .chat-item.active .chat-icon { opacity: 1; }
 .chat-item-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+@keyframes kail-spin { to { transform: rotate(360deg); } }
+.loading-icon {
+    animation: kail-spin 3s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    .loading-icon { animation: none; }
+}
+
 /* Hover action buttons on chat items */
 .chat-item-actions {
   display: none;

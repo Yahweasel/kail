@@ -18,6 +18,7 @@ import * as lockf from "lockable-forage";
 
 import { dce } from "./dom";
 import * as events from "./events";
+import * as icons from "./icons";
 import * as iface from "./iface";
 import "./public";
 import * as ui from "./ui";
@@ -114,6 +115,7 @@ export async function setConversationName(
 
 interface ConversationButton {
     box: HTMLElement;
+    icon: HTMLElement;
     title: HTMLElement;
     dl: HTMLElement;
     del: HTMLElement;
@@ -126,6 +128,26 @@ export const conversationButtons: Record<number, ConversationButton> =
     Object.create(null);
 
 /**
+ * Mark a conversation as open (currently running).
+ */
+export function openConversation(conv: iface.Conversation) {
+    openConversations[conv.id] = conv;
+    const btn = conversationButtons[conv.id];
+    if (btn)
+        btn.icon.innerHTML = icons.loading;
+}
+
+/**
+ * Mark a conversation as closed (not currently running).
+ */
+export function closeConversation(conv: iface.Conversation) {
+    delete openConversations[conv.id];
+    const btn = conversationButtons[conv.id];
+    if (btn)
+        btn.icon.innerHTML = icons.chat;
+}
+
+/**
  * Create a chat list box element for a conversation.
  * @param id  ID of the conversation to push
  * @param name  Name of the conversation to push
@@ -135,7 +157,7 @@ function chatListBox(id: number, name: string | null): ConversationButton {
     const box = dce("div");
     box.className = "chat-item";
     box.innerHTML = `
-        <svg class="chat-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 9a2 2 0 0 1-2 2H4l-3 3V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2z"/></svg>
+        <span>${icons.chat}</span>
         <span class="chat-item-label"></span>
         <div class="chat-item-actions">
             <button class="chat-action-btn" title="Download as JSON">
@@ -166,6 +188,8 @@ function chatListBox(id: number, name: string | null): ConversationButton {
         } else
             newConversation();
     };
+
+    const icon = <HTMLElement> box.children[0];
 
     const title = <HTMLElement> box.children[1];
     title.innerText = title.title = name || (id + "");
@@ -210,6 +234,7 @@ function chatListBox(id: number, name: string | null): ConversationButton {
 
     const ret = {
         box,
+        icon,
         title,
         dl,
         del
