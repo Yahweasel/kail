@@ -113,7 +113,7 @@ async function sendMessage() {
 
         } else {
             // Assume image
-            content.push(<iface.MessageContentImage> {
+            content.push(<iface.MessageContentImageOpenAI> {
                 type: "image_url",
                 image_url: {url: data}
             });

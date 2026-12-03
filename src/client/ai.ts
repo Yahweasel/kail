@@ -45,6 +45,19 @@ export async function complete(conv: iface.Conversation) {
         if (!lastMessage)
             break;
 
+        // Collect tool calls
+        let toolCalls = <(iface.FunctionCall | iface.MessageContentTool)[]> [];
+        if (typeof lastMessage.content !== "string") {
+            for (const part of lastMessage.content) {
+                if (part.type === "tool_use")
+                    toolCalls.push(part);
+            }
+        }
+        if (lastMessage.tool_calls) {
+            for (const tc of lastMessage.tool_calls)
+                toolCalls.push(tc);
+        }
+
         if (
             lastMessage.role === "user" ||
             lastMessage.role === "tool"
@@ -53,17 +66,31 @@ export async function complete(conv: iface.Conversation) {
             if (!await completeAssistant(conv))
                 break;
 
-        } else if (
-            lastMessage.role === "assistant" &&
-            lastMessage.tool_calls
-        ) {
+        } else if (lastMessage.role === "assistant" && toolCalls.length) {
             // Assistant message, but with function calls
-            for (const tc of lastMessage.tool_calls) {
-                const tool = KAIL.tools[tc.function.name];
+            for (const tca of toolCalls) {
+                // Regularize
+                let id: string;
+                let name: string;
+                let args: string;
+
+                if ((<iface.FunctionCall> tca).function) {
+                    const tc = <iface.FunctionCall> tca;
+                    id = tc.id;
+                    name = tc.function.name;
+                    args = tc.function.arguments;
+                } else {
+                    const tc = <iface.MessageContentTool> tca;
+                    id = tc.id;
+                    name = tc.name;
+                    args = tc.input;
+                }
+
+                const tool = KAIL.tools[name];
 
                 const msg: iface.Message = {
                     role: "tool",
-                    tool_call_id: tc.id,
+                    tool_call_id: id,
                     content: ""
                 };
 
@@ -82,7 +109,7 @@ export async function complete(conv: iface.Conversation) {
                 const p = (async () => {
                     if (tool) {
                         try {
-                            return await tool.function(conv, tc.function.arguments);
+                            return await tool.function(conv, args);
                         } catch (ex) {
                             return `ERROR: ${ex}`;
                         }
@@ -172,7 +199,7 @@ export async function complete(conv: iface.Conversation) {
 async function completeAssistant(conv: iface.Conversation) {
     const msg = conv.inProgress = <iface.Message> {
         role: "assistant",
-        content: ""
+        content: []
     };
 
     let cursor: HTMLElement | null = null;
@@ -180,7 +207,7 @@ async function completeAssistant(conv: iface.Conversation) {
     let smdNode: HTMLElement | null = null;
     let smdRender: smd.Default_Renderer | null = null;
     let smdParser: smd.Parser | null = null;
-    let currentFunctionIdx = -1;
+    let currentToolCall: iface.MessageContentTool | null = null;
     let forcingName = false;
 
     function customCursor(f: any) {
@@ -246,15 +273,33 @@ async function completeAssistant(conv: iface.Conversation) {
 
 
     try {
-        const inputMessages = await proc.dataFixup(conv.messages);
+        const anthropic = ui.settings.useAnthropicAPI.checked;
+        const inputMessages = await proc.dataFixup(
+            conv.messages, anthropic ? "anthropic" : "openai"
+        );
 
         // Set up our query with the settings
         const req: any = {
             model: KAIL.model,
             stream: true,
-            messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.enabled).map(x => x.schema)
+            messages: inputMessages
         };
+
+        if (anthropic) {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.enabled)
+                .map(x => ({
+                    name: x.name,
+                    description: x.schema.function.description,
+                    input_schema: x.schema.function.parameters
+                }));
+
+            req.max_tokens = 1024*1024*1024;
+        } else {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.enabled)
+                .map(x => x.schema);
+        }
 
         // Force naming
         if (
@@ -264,14 +309,21 @@ async function completeAssistant(conv: iface.Conversation) {
             KAIL.tools["set_chat_name"].enabled
         ) {
             // Force the AI to set a chat title first
-            req.tool_choice = "required";
+            req.tool_choice = anthropic
+                ? {"type": "tool", "name": "set_chat_name"} : "required";
 
             if (conv.messages.findIndex(x => x.role === "assistant") >= 0) {
                 /* It just used some other tool, so really *force it* to name
                  * the chat */
-                req.tools = req.tools.filter(
-                    (x: any) => x.function.name === "set_chat_name"
-                );
+                if (anthropic) {
+                    req.tools = req.tools.filter(
+                        (x: any) => x.name === "set_chat_name"
+                    );
+                } else {
+                    req.tools = req.tools.filter(
+                        (x: any) => x.function.name === "set_chat_name"
+                    );
+                }
                 req.thinking_budget_tokens =
                     req.reasoning_budget_tokens =
                     0;
@@ -306,13 +358,14 @@ async function completeAssistant(conv: iface.Conversation) {
             },
             body: JSON.stringify(req)
         };
-        let f = await fetch(`${KAIL.host}${bili}/v1/chat/completions`, reqInit);
+        const apiTarget = anthropic ? "messages" : "chat/completions";
+        let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
 
         if (f.status === 413 /* content too large */) {
             // Try lossy
             req.messages = await proc.lossyConversation(inputMessages);
             reqInit.body = JSON.stringify(req);
-            f = await fetch(`${KAIL.host}${bili}/v1/chat/completions`, reqInit);
+            f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         }
 
         if (f.status < 200 || f.status >= 300) {
@@ -333,21 +386,17 @@ async function completeAssistant(conv: iface.Conversation) {
             input = lines.pop()!;
             for (const line of lines) {
                 if (!line || line[0] === ":") continue;
-                const parts = /^data: *(.*)/.exec(line);
+                const parts = /^([^:]*): *(.*)/.exec(line);
                 if (!parts) {
                     throw Error(
                         `Invalid data from completion server: ${JSON.stringify(line)}`
                     );
                 }
-                if (parts[1][0] === "[") continue;
-                const res = JSON.parse(parts[1]);
-                if (!res.choices)
-                    throw Error(`Invalid data from completion server: ${parts[1]}`);
-                if (!res.choices[0]) {
-                    // This packet just has other metadata
+                if (parts[1] !== "data") continue;
+                if (parts[2][0] === "[") continue;
+                const delta = proc.deltaRegularize(JSON.parse(parts[2]));
+                if (!delta)
                     continue;
-                }
-                const delta = res.choices[0].delta;
 
                 // To handle scrolling non-aggressively
                 const scrolledToBottom =
@@ -355,91 +404,168 @@ async function completeAssistant(conv: iface.Conversation) {
                     ui.messages.scrollTop -
                     ui.messages.clientHeight <= 4;
 
-                // Append this delta, whatever it may be
-                if (delta.reasoning_content) {
-                    if (conv === ui.currentConversation) {
-                        getCursor();
-                        if (!msg.reasoning_content) {
-                            /* No reasoning content yet, so there's no reasoning
-                             * content box */
-                            const rbox = ui.mkCollapsible("reasoning");
-                            box!.body.appendChild(rbox.box);
-                            moveCursor(rbox.body);
+                let contentPart: iface.MessageContent;
+                if (delta.content.type !== "none") {
+                    const content = <iface.MessageContent[]> msg.content;
+
+                    let idx = delta.index;
+                    if (idx < 0) {
+                        /* Check if we should be using the last one or making a
+                         * new one. */
+                        if (
+                            msg.content.length > 0 &&
+                            (delta.content.type === "thinking" || delta.content.type === "text")
+                        ) {
+                            idx = msg.content.length - 1;
+                            contentPart = content[idx];
+                            if (contentPart.type !== delta.content.type)
+                                idx++;
+                        } else {
+                            idx = msg.content.length;
                         }
-                        insertAtCursor(delta.reasoning_content);
                     }
 
-                    if (!msg.reasoning_content)
-                        msg.reasoning_content = "";
-                    msg.reasoning_content += delta.reasoning_content;
+                    // Get up to this part
+                    while (idx > msg.content.length) {
+                        (<iface.MessageContent[]> msg.content).push({
+                            type: "thinking",
+                            thinking: ""
+                        });
+                    }
 
-                } else if (delta.tool_calls) {
-                    for (const tool_call of delta.tool_calls) {
-                        const idx = tool_call.index || ((currentFunctionIdx < 0)
-                            ? 0 : currentFunctionIdx);
-
-                        msg.tool_calls = msg.tool_calls || [];
-                        while (msg.tool_calls.length <= idx) {
-                            msg.tool_calls.push({
-                                id: "",
-                                type: "function",
-                                function: {
-                                    name: "",
-                                    arguments: ""
-                                }
+                    // And possibly append it
+                    if (idx >= msg.content.length) {
+                        if (delta.content.type === "thinking") {
+                            content.push({
+                                type: "thinking",
+                                thinking: ""
                             });
-                        }
-                        const tc = msg.tool_calls[idx];
 
-                        if (typeof tool_call.id === "string")
-                            tc.id += tool_call.id;
-                        if (typeof tool_call.call_id === "string")
-                            tc.call_id += tool_call.call_id;
-                        if (typeof tool_call.function === "object") {
-                            if (typeof tool_call.function.name === "string")
-                                tc.function.name += tool_call.function.name;
-                            if (typeof tool_call.function.arguments === "string")
-                                tc.function.arguments += tool_call.function.arguments;
-                        }
+                        } else if (delta.content.type === "text") {
+                            content.push({
+                                type: "text",
+                                text: ""
+                            });
 
+                        } else if (delta.content.type === "tool_use") {
+                            content.push({
+                                type: "tool_use",
+                                id: "",
+                                name: "",
+                                input: ""
+                            });
+
+                        } else {
+                            content.push(delta.content);
+
+                            /* We've already consumed this content, so don't try to
+                             * re-append it. */
+                            delta.content = {
+                                type: "none"
+                            };
+
+                        }
+                    }
+
+                    contentPart = content[idx];
+                }
+
+                // Append this delta, whatever it may be
+                switch (delta.content.type) {
+                    case "thinking":
                         if (conv === ui.currentConversation) {
                             getCursor();
-                            if (idx !== currentFunctionIdx) {
+                            let node = <HTMLElement> cursor!.parentNode;
+                            let inReasoning = false;
+                            while (node) {
+                                if (
+                                    node.classList &&
+                                    node.classList.contains("collapsible-body-reasoning")
+                                ) {
+                                    inReasoning = true;
+                                    break;
+                                }
+                                node = <HTMLElement> node.parentNode;
+                            }
+                            if (!inReasoning) {
+                                const rbox = ui.mkCollapsible("reasoning");
+                                box!.body.appendChild(rbox.box);
+                                moveCursor(rbox.body);
+                            }
+                            insertAtCursor(delta.content.thinking);
+                        }
+
+                        (<iface.MessageContentThinking> contentPart!).thinking +=
+                            delta.content.thinking;
+                        break;
+
+                    case "tool_use":
+                    {
+                        // We need to detect when we've changed tools by ID
+                        let tc = <iface.MessageContentTool> contentPart!;
+                        if (
+                            delta.content.id && tc.id &&
+                            delta.content.id !== tc.id
+                        ) {
+                            tc = {
+                                type: "tool_use",
+                                id: "",
+                                name: "",
+                                input: ""
+                            };
+                            (<iface.MessageContent[]> msg.content).push(tc);
+                        }
+
+                        if (delta.content.id)
+                            tc.id += delta.content.id;
+                        if (delta.content.call_id) {
+                            tc.call_id = tc.call_id || "";
+                            tc.call_id += delta.content.call_id;
+                        }
+                        if (delta.content.name)
+                            tc.name += delta.content.name;
+                        if (delta.content.input)
+                            tc.input += delta.content.input;
+
+                        if (conv === ui.currentConversation && tc.name) {
+                            getCursor();
+                            if (tc !== currentToolCall) {
                                 // No tool call content yet, so make the box
                                 const tbox = ui.mkCollapsible(
-                                    "tool-use", `: ${tc.function.name}`
+                                    "tool-use", `: ${tc.name}`
                                 );
                                 box!.body.appendChild(tbox.box);
                                 moveCursor(tbox.body);
                             }
-                            if (tool_call.function && tool_call.function.arguments)
-                                insertAtCursor(tool_call.function.arguments, true);
+                            if (delta.content.input)
+                                insertAtCursor(delta.content.input, true);
                         }
 
-                        currentFunctionIdx = idx;
+                        currentToolCall = tc;
+                        break;
                     }
 
-                } else if (delta.content) {
-                    if (conv === ui.currentConversation) {
-                        getCursor();
-                        if (smdNode !== box!.body) {
-                            /* There was reasoning, so put the cursor out of the
-                             * reasoning box */
-                            moveCursor(box!.body);
+                    case "text":
+                        if (conv === ui.currentConversation) {
+                            getCursor();
+                            if (smdNode !== box!.body) {
+                                /* There was reasoning, so put the cursor out of the
+                                 * reasoning box */
+                                moveCursor(box!.body);
+                            }
+                            insertAtCursor(delta.content.text);
                         }
-                        insertAtCursor(delta.content);
-                    }
 
-                    msg.content += delta.content;
+                        (<iface.MessageContentText> contentPart!).text +=
+                            delta.content.text;
+                        break;
 
-                } else if (
-                    delta.content === null || Object.keys(delta).length === 0
-                ) {
-                    // Just a keepalive
+                    case "none":
+                        // Introduced by our own system
+                        break;
 
-                } else {
-                    throw Error(JSON.stringify(delta));
-
+                    default:
+                        throw new Error(`Unexpected delta type ${delta.content.type}`);
                 }
 
                 // Conditionally keep it scrolled
@@ -456,7 +582,10 @@ async function completeAssistant(conv: iface.Conversation) {
 
     } catch (ex) {
         msg.role = "system";
-        msg.content += `\n\nERROR: ${ex}`;
+        (<iface.MessageContent[]> msg.content).push({
+            type: "text",
+            text: `\n\nERROR: ${ex}`
+        });
 
     }
 
@@ -464,8 +593,13 @@ async function completeAssistant(conv: iface.Conversation) {
     ui.setCursor(null);
 
     if (conv.inProgress) {
-        const msg = conv.inProgress;
+        let msg = conv.inProgress;
         delete conv.inProgress;
+
+        /* Our deltas always make Anthropic-style messages. Regularize them back to
+         * OpenAI if we're not on the Anthropic API. */
+        if (!ui.settings.useAnthropicAPI.checked)
+            msg = proc.dataFixup([msg], "openai")[0];
 
         if (forcingName) {
             if (msg.role === "system" || !msg.tool_calls || !msg.tool_calls.length) {

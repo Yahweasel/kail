@@ -166,6 +166,11 @@ export const settings = {
     forceName: <HTMLInputElement> gebi("cfg-force-name")!,
 
     /**
+     * Use the Anthropic API.
+     */
+    useAnthropicAPI: <HTMLInputElement> gebi("cfg-use-anthropic-api")!,
+
+    /**
      * Use bili proxy.
      */
     useBili: <HTMLInputElement> gebi("cfg-use-bili")!,
@@ -297,12 +302,22 @@ export function mkMsgBox(
     if (msg.role === "tool") {
         msgLoop:
         for (const msg2 of conv.messages) {
-            if (msg2.role !== "assistant" || !msg2.tool_calls)
+            if (msg2.role !== "assistant")
                 continue;
-            for (const tc of msg2.tool_calls) {
-                if (tc.id === msg.tool_call_id) {
-                    suffix = `: ${tc.function.name}`;
-                    break msgLoop;
+            if (typeof msg2.content !== "string") {
+                for (const part of msg2.content) {
+                    if (part.type === "tool_use" && part.id === msg.tool_call_id) {
+                        suffix = `: ${part.name}`;
+                        break msgLoop;
+                    }
+                }
+            }
+            if (msg2.tool_calls) {
+                for (const tc of msg2.tool_calls) {
+                    if (tc.id === msg.tool_call_id) {
+                        suffix = `: ${tc.function.name}`;
+                        break msgLoop;
+                    }
                 }
             }
         }
@@ -399,6 +414,14 @@ export function mkMsgBox(
 
     for (const part of content) {
         switch (part.type) {
+            case "thinking":
+            {
+                const tbox = mkCollapsible("reasoning");
+                body.appendChild(tbox.box);
+                markdown(tbox.body, part.thinking);
+                break;
+            }
+
             case "text":
                 if (msg.role === "tool") {
                     const tbox = mkCollapsible("tool");
@@ -411,18 +434,32 @@ export function mkMsgBox(
                 }
                 break;
 
+            case "tool_use":
+            {
+                const tbox = mkCollapsible("tool-use", `: ${part.name}`);
+                body.appendChild(tbox.box);
+                tbox.body.innerText = part.input;
+                break;
+            }
+
             case "image_url":
+            case "image":
             {
                 const img = dce("img");
                 img.className = "msg-image";
+                let url: string;
+                if (part.type === "image_url")
+                    url = part.image_url.url;
+                else
+                    url = part.source.url;
                 loadSteps.push(new Promise(res => {
                     img.onload = img.onerror = res;
                 }));
-                img.src = part.image_url.url;
+                img.src = url;
                 img.alt = "image";
                 body.appendChild(img);
 
-                img.onclick = () => openLightbox(part.image_url.url);
+                img.onclick = () => openLightbox(url);
                 break;
             }
 
@@ -540,13 +577,13 @@ export function mkCollapsible(
     const box = dce("div");
     box.className = `collapsible-block ${cls}`;
     box.innerHTML = `
-        <div class="collapsible-trigger">
+        <div class="collapsible-trigger collapsible-trigger-${type}">
             ${icon}
             <span class="block-label">${label}</span>
             <span class="block-badge">${badge}</span>
             <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
         </div>
-        <div class="collapsible-body"></div>`;
+        <div class="collapsible-body collapsible-body-${type}"></div>`;
     (<HTMLElement> box.children[0]).onclick = toggleCollapsible;
 
     let body = <HTMLElement> box.children[1];

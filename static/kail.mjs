@@ -1869,6 +1869,10 @@ const settings = {
      */
     forceName: gebi("cfg-force-name"),
     /**
+     * Use the Anthropic API.
+     */
+    useAnthropicAPI: gebi("cfg-use-anthropic-api"),
+    /**
      * Use bili proxy.
      */
     useBili: gebi("cfg-use-bili"),
@@ -1961,12 +1965,22 @@ function mkMsgBox(conv, msg, opts = {}) {
     let suffix = "";
     if (msg.role === "tool") {
         msgLoop: for (const msg2 of conv.messages) {
-            if (msg2.role !== "assistant" || !msg2.tool_calls)
+            if (msg2.role !== "assistant")
                 continue;
-            for (const tc of msg2.tool_calls) {
-                if (tc.id === msg.tool_call_id) {
-                    suffix = `: ${tc.function.name}`;
-                    break msgLoop;
+            if (typeof msg2.content !== "string") {
+                for (const part of msg2.content) {
+                    if (part.type === "tool_use" && part.id === msg.tool_call_id) {
+                        suffix = `: ${part.name}`;
+                        break msgLoop;
+                    }
+                }
+            }
+            if (msg2.tool_calls) {
+                for (const tc of msg2.tool_calls) {
+                    if (tc.id === msg.tool_call_id) {
+                        suffix = `: ${tc.function.name}`;
+                        break msgLoop;
+                    }
                 }
             }
         }
@@ -2048,6 +2062,13 @@ function mkMsgBox(conv, msg, opts = {}) {
         : msg.content;
     for (const part of content) {
         switch (part.type) {
+            case "thinking":
+                {
+                    const tbox = mkCollapsible("reasoning");
+                    body.appendChild(tbox.box);
+                    markdown(tbox.body, part.thinking);
+                    break;
+                }
             case "text":
                 if (msg.role === "tool") {
                     const tbox = mkCollapsible("tool");
@@ -2060,17 +2081,30 @@ function mkMsgBox(conv, msg, opts = {}) {
                     body.appendChild(p);
                 }
                 break;
+            case "tool_use":
+                {
+                    const tbox = mkCollapsible("tool-use", `: ${part.name}`);
+                    body.appendChild(tbox.box);
+                    tbox.body.innerText = part.input;
+                    break;
+                }
             case "image_url":
+            case "image":
                 {
                     const img = dce("img");
                     img.className = "msg-image";
+                    let url;
+                    if (part.type === "image_url")
+                        url = part.image_url.url;
+                    else
+                        url = part.source.url;
                     loadSteps.push(new Promise(res => {
                         img.onload = img.onerror = res;
                     }));
-                    img.src = part.image_url.url;
+                    img.src = url;
                     img.alt = "image";
                     body.appendChild(img);
-                    img.onclick = () => openLightbox(part.image_url.url);
+                    img.onclick = () => openLightbox(url);
                     break;
                 }
             case "input_audio":
@@ -2167,13 +2201,13 @@ function mkCollapsible(type, labelSuffix = "") {
     const box = dce("div");
     box.className = `collapsible-block ${cls}`;
     box.innerHTML = `
-        <div class="collapsible-trigger">
+        <div class="collapsible-trigger collapsible-trigger-${type}">
             ${icon}
             <span class="block-label">${label}</span>
             <span class="block-badge">${badge}</span>
             <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
         </div>
-        <div class="collapsible-body"></div>`;
+        <div class="collapsible-body collapsible-body-${type}"></div>`;
     box.children[0].onclick = toggleCollapsible;
     let body = box.children[1];
     if (type === "tool-use" || type === "tool") {
@@ -2388,6 +2422,9 @@ function chatListBox(id, name) {
         delete conversationNames[id];
         delete conversationButtons[id];
         lf.removeItem(`conv${id}`);
+        const ids = Object.keys(conversationNames).map(x => +x);
+        lf.setItem("conversations", ids);
+        lf.setItem("conversationNames", conversationNames);
         // And clear the UI if it's current
         if (currentConversation && currentConversation.id === id)
             newConversation();
@@ -2530,6 +2567,7 @@ if (!settings.model.value)
 onModelChange();
 // Other settings
 await settingCheckbox(settings.forceName, "force-name");
+await settingCheckbox(settings.useAnthropicAPI, "use-anthropic-api");
 await settingCheckbox(settings.useBili, "use-bili");
 await settingValue(settings.reqParams, "req-parameters");
 await settingCheckbox(settings.toolsEnabled, "tools-enabled");
@@ -2629,7 +2667,10 @@ async function lossyImage(image) {
         return lossyImageCache.get(image);
     // 1. Convert it to an Image
     const img = new Image();
-    img.src = image.image_url.url;
+    if (image.type === "image_url")
+        img.src = image.image_url.url;
+    else
+        img.src = image.source.url;
     {
         const ok = await new Promise(res => {
             img.onload = () => res(true);
@@ -2667,10 +2708,22 @@ async function lossyImage(image) {
     //(await tryFormat("image/webp", 0.8)) ||
     (await tryFormat("image/jpeg", 0.9));
     if (ret) {
-        const lossy = {
-            type: "image_url",
-            image_url: { url: ret }
-        };
+        let lossy;
+        if (image.type === "image_url") {
+            lossy = {
+                type: "image_url",
+                image_url: { url: ret }
+            };
+        }
+        else {
+            lossy = {
+                type: "image",
+                source: {
+                    type: "url",
+                    url: ret
+                }
+            };
+        }
         lossyImageCache.set(image, lossy);
         return lossy;
     }
@@ -2711,26 +2764,64 @@ async function lossyConversation(conv) {
  * metadata, and removes data: URI headers from audio and video data for
  * llama.cpp compatibility.
  * @param conv  Conversation to fix up
+ * @param api  API to use (OpenAI or Anthropic)
  * @returns Copy of conversation with fixed up data URLs
  */
-async function dataFixup(conv) {
+function dataFixup(conv, api) {
     const ret = [];
     for (const c of conv) {
-        if (c.kail_hidden) {
+        if (c.kail_hidden)
             continue;
-        }
         if (typeof c.content === "string") {
-            ret.push(c);
+            let cc = c;
+            // Perhaps lift reasoning content
+            if (api === "anthropic" &&
+                (c.reasoning_content || c.tool_calls)) {
+                cc = {
+                    role: c.role,
+                    content: [{
+                            type: "text",
+                            text: c.content
+                        }]
+                };
+                // Lift reasoning
+                if (c.reasoning_content) {
+                    cc.content.unshift({
+                        type: "thinking",
+                        thinking: c.reasoning_content
+                    });
+                }
+                // Lift tool calls
+                if (c.tool_calls) {
+                    for (const tc of c.tool_calls) {
+                        cc.content.push({
+                            type: "tool_use",
+                            id: tc.id,
+                            name: tc.function.name,
+                            input: tc.function.arguments
+                        });
+                    }
+                }
+            }
+            ret.push(cc);
             continue;
         }
+        // Modify the content to fit the API
         const cc = {};
         Object.assign(cc, c);
         cc.content = [];
+        if (api === "anthropic" && c.reasoning_content) {
+            cc.content.push({
+                type: "thinking",
+                thinking: c.reasoning_content
+            });
+            delete cc.reasoning_content;
+        }
         for (const part of c.content) {
-            const pp = {};
+            let pp = {};
             Object.assign(pp, part);
             delete pp._meta;
-            cc.content.push(pp);
+            // Audio and video is really just meant to be Base64
             if (part.type === "input_audio" ||
                 part.type === "input_video") {
                 let url;
@@ -2746,10 +2837,202 @@ async function dataFixup(conv) {
                 else
                     pp.input_video = data;
             }
+            // Convert between APIs
+            if (api === "openai") {
+                if (part.type === "thinking") {
+                    if (typeof cc.reasoning_content !== "string")
+                        cc.reasoning_content = "";
+                    cc.reasoning_content += part.thinking;
+                    continue;
+                }
+                else if (part.type === "tool_use") {
+                    cc.tool_calls = cc.tool_calls || [];
+                    cc.tool_calls.push({
+                        type: "function",
+                        id: part.id,
+                        function: {
+                            name: part.name,
+                            arguments: part.input
+                        }
+                    });
+                    continue;
+                }
+                else if (part.type === "image") {
+                    pp = {
+                        type: "image_url",
+                        image_url: {
+                            url: part.source.url
+                        }
+                    };
+                }
+            }
+            else if (api === "anthropic") {
+                if (part.type === "tool_use") {
+                    pp = {
+                        type: "tool_use",
+                        id: part.id,
+                        name: part.name,
+                        input: JSON.parse(part.input)
+                    };
+                }
+                else if (part.type === "image_url") {
+                    pp = {
+                        type: "image",
+                        source: {
+                            type: "url",
+                            url: part.image_url.url
+                        }
+                    };
+                }
+            }
+            cc.content.push(pp);
+        }
+        // Modify tool calls to fit the API
+        if (api === "anthropic" && c.tool_calls) {
+            for (const tc of c.tool_calls) {
+                cc.content.push({
+                    type: "tool_use",
+                    id: tc.id,
+                    name: tc.function.name,
+                    input: tc.function.arguments
+                });
+            }
+            delete cc.tool_calls;
+        }
+        // If we just flattened the content down to a single text, replace it
+        if (cc.content.length === 1 &&
+            cc.content[0].type === "text") {
+            cc.content = cc.content[0].text;
         }
         ret.push(cc);
     }
     return ret;
+}
+/**
+ * Regularize delta messages from whichever API (OpenAI or Anthropic).
+ * @param delta  The delta message to regularize
+ * @returns The delta to apply, or null if none
+ */
+function deltaRegularize(delta) {
+    // Metadata
+    if (!delta || delta.type === "message_start")
+        return null;
+    const ret = {
+        index: -1,
+        content: null
+    };
+    if (delta.choices) {
+        // OpenAI API
+        if (!delta.choices[0] || !delta.choices[0].delta) {
+            // More metadata
+            return null;
+        }
+        delta = delta.choices[0].delta;
+        if (delta.reasoning_content) {
+            ret.content = {
+                type: "thinking",
+                thinking: delta.reasoning_content
+            };
+        }
+        else if (delta.tool_calls) {
+            if (delta.tool_calls.length !== 1) {
+                throw new Error(`Cannot accept multiple tool calls in one delta: ${JSON.stringify(delta)}`);
+            }
+            const tool_call = delta.tool_calls[0];
+            const tc = {
+                type: "tool_use",
+                id: "",
+                name: "",
+                input: ""
+            };
+            if (tool_call.index)
+                ret.index = tool_call.index;
+            if (tool_call.id)
+                tc.id = tool_call.id;
+            if (tool_call.function) {
+                if (tool_call.function.name)
+                    tc.name = tool_call.function.name;
+                if (tool_call.function.arguments)
+                    tc.input = tool_call.function.arguments;
+            }
+            ret.content = tc;
+        }
+        else if (typeof delta.content === "string") {
+            ret.content = {
+                type: "text",
+                text: delta.content
+            };
+        }
+        else {
+            if (delta.content === null || Object.keys(delta).length === 0) {
+                // Just a keepalive
+                return null;
+            }
+            throw new Error(`Unrecognized OpenAI delta: ${JSON.stringify(delta)}`);
+        }
+        return ret;
+    }
+    else if (delta.type) {
+        // Anthropic API
+        if (delta.type === "content_block_start") {
+            ret.index = delta.index;
+            delta = delta.content_block;
+        }
+        else if (delta.type === "content_block_delta") {
+            ret.index = delta.index;
+            delta = delta.delta;
+        }
+        switch (delta.type) {
+            case "thinking":
+            case "thinking_delta":
+                ret.content = {
+                    type: "thinking",
+                    thinking: delta.thinking
+                };
+                break;
+            case "tool_use":
+            case "input_json":
+            case "input_json_delta":
+                {
+                    let recognized = false;
+                    const tc = {
+                        type: "tool_use"
+                    };
+                    if (delta.id)
+                        tc.id = delta.id;
+                    if (delta.name) {
+                        recognized = true;
+                        tc.name = delta.name;
+                    }
+                    if (delta.partial_json) {
+                        recognized = true;
+                        tc.input = delta.partial_json;
+                    }
+                    if (!recognized) {
+                        throw new Error(`Unrecognized Anthropic tool call: ${JSON.stringify(delta)}`);
+                    }
+                    ret.content = tc;
+                    break;
+                }
+            case "text":
+            case "text_delta":
+                ret.content = {
+                    type: "text",
+                    text: delta.text
+                };
+                break;
+            case "signature":
+            case "signature_delta":
+            case "content_block_stop":
+            case "message_delta":
+            case "message_stop":
+                return null;
+            default:
+                throw new Error(`Unrecognized Anthropic delta: ${JSON.stringify(delta)}`);
+        }
+        return ret;
+    }
+    throw new Error(`Unrecognized delta: ${JSON.stringify(delta)}`);
 }
 
 /*
@@ -2782,20 +3065,47 @@ async function complete(conv) {
         const lastMessage = conv.messages[conv.messages.length - 1];
         if (!lastMessage)
             break;
+        // Collect tool calls
+        let toolCalls = [];
+        if (typeof lastMessage.content !== "string") {
+            for (const part of lastMessage.content) {
+                if (part.type === "tool_use")
+                    toolCalls.push(part);
+            }
+        }
+        if (lastMessage.tool_calls) {
+            for (const tc of lastMessage.tool_calls)
+                toolCalls.push(tc);
+        }
         if (lastMessage.role === "user" ||
             lastMessage.role === "tool") {
             // Need assistant completion
             if (!await completeAssistant(conv))
                 break;
         }
-        else if (lastMessage.role === "assistant" &&
-            lastMessage.tool_calls) {
+        else if (lastMessage.role === "assistant" && toolCalls.length) {
             // Assistant message, but with function calls
-            for (const tc of lastMessage.tool_calls) {
-                const tool = KAIL.tools[tc.function.name];
+            for (const tca of toolCalls) {
+                // Regularize
+                let id;
+                let name;
+                let args;
+                if (tca.function) {
+                    const tc = tca;
+                    id = tc.id;
+                    name = tc.function.name;
+                    args = tc.function.arguments;
+                }
+                else {
+                    const tc = tca;
+                    id = tc.id;
+                    name = tc.name;
+                    args = tc.input;
+                }
+                const tool = KAIL.tools[name];
                 const msg = {
                     role: "tool",
-                    tool_call_id: tc.id,
+                    tool_call_id: id,
                     content: ""
                 };
                 if (lastMessage.kail_hidden)
@@ -2811,7 +3121,7 @@ async function complete(conv) {
                 const p = (async () => {
                     if (tool) {
                         try {
-                            return await tool.function(conv, tc.function.arguments);
+                            return await tool.function(conv, args);
                         }
                         catch (ex) {
                             return `ERROR: ${ex}`;
@@ -2896,14 +3206,14 @@ async function completeAssistant(conv) {
     var _a, e_1, _b, _c;
     const msg = conv.inProgress = {
         role: "assistant",
-        content: ""
+        content: []
     };
     let cursor$1 = null;
     let box = null;
     let smdNode = null;
     let smdRender = null;
     let smdParser = null;
-    let currentFunctionIdx = -1;
+    let currentToolCall = null;
     let forcingName = false;
     function customCursor(f) {
         return function (data) {
@@ -2962,25 +3272,46 @@ async function completeAssistant(conv) {
         messages.scrollTop = messages.scrollHeight;
     }
     try {
-        const inputMessages = await dataFixup(conv.messages);
+        const anthropic = settings.useAnthropicAPI.checked;
+        const inputMessages = await dataFixup(conv.messages, anthropic ? "anthropic" : "openai");
         // Set up our query with the settings
         const req = {
             model: KAIL.model,
             stream: true,
-            messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.enabled).map(x => x.schema)
+            messages: inputMessages
         };
+        if (anthropic) {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.enabled)
+                .map(x => ({
+                name: x.name,
+                description: x.schema.function.description,
+                input_schema: x.schema.function.parameters
+            }));
+            req.max_tokens = 1024 * 1024 * 1024;
+        }
+        else {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.enabled)
+                .map(x => x.schema);
+        }
         // Force naming
         if (!conv.name &&
             settings.forceName.checked &&
             KAIL.tools["set_chat_name"] &&
             KAIL.tools["set_chat_name"].enabled) {
             // Force the AI to set a chat title first
-            req.tool_choice = "required";
+            req.tool_choice = anthropic
+                ? { "type": "tool", "name": "set_chat_name" } : "required";
             if (conv.messages.findIndex(x => x.role === "assistant") >= 0) {
                 /* It just used some other tool, so really *force it* to name
                  * the chat */
-                req.tools = req.tools.filter((x) => x.function.name === "set_chat_name");
+                if (anthropic) {
+                    req.tools = req.tools.filter((x) => x.name === "set_chat_name");
+                }
+                else {
+                    req.tools = req.tools.filter((x) => x.function.name === "set_chat_name");
+                }
                 req.thinking_budget_tokens =
                     req.reasoning_budget_tokens =
                         0;
@@ -3011,12 +3342,13 @@ async function completeAssistant(conv) {
             },
             body: JSON.stringify(req)
         };
-        let f = await fetch(`${KAIL.host}${bili}/v1/chat/completions`, reqInit);
+        const apiTarget = anthropic ? "messages" : "chat/completions";
+        let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         if (f.status === 413 /* content too large */) {
             // Try lossy
             req.messages = await lossyConversation(inputMessages);
             reqInit.body = JSON.stringify(req);
-            f = await fetch(`${KAIL.host}${bili}/v1/chat/completions`, reqInit);
+            f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         }
         if (f.status < 200 || f.status >= 300) {
             let detail = null;
@@ -3041,98 +3373,160 @@ async function completeAssistant(conv) {
                 for (const line of lines) {
                     if (!line || line[0] === ":")
                         continue;
-                    const parts = /^data: *(.*)/.exec(line);
+                    const parts = /^([^:]*): *(.*)/.exec(line);
                     if (!parts) {
                         throw Error(`Invalid data from completion server: ${JSON.stringify(line)}`);
                     }
-                    if (parts[1][0] === "[")
+                    if (parts[1] !== "data")
                         continue;
-                    const res = JSON.parse(parts[1]);
-                    if (!res.choices)
-                        throw Error(`Invalid data from completion server: ${parts[1]}`);
-                    if (!res.choices[0]) {
-                        // This packet just has other metadata
+                    if (parts[2][0] === "[")
                         continue;
-                    }
-                    const delta = res.choices[0].delta;
+                    const delta = deltaRegularize(JSON.parse(parts[2]));
+                    if (!delta)
+                        continue;
                     // To handle scrolling non-aggressively
                     const scrolledToBottom = messages.scrollHeight -
                         messages.scrollTop -
                         messages.clientHeight <= 4;
-                    // Append this delta, whatever it may be
-                    if (delta.reasoning_content) {
-                        if (conv === currentConversation) {
-                            getCursor();
-                            if (!msg.reasoning_content) {
-                                /* No reasoning content yet, so there's no reasoning
-                                 * content box */
-                                const rbox = mkCollapsible("reasoning");
-                                box.body.appendChild(rbox.box);
-                                moveCursor(rbox.body);
+                    let contentPart;
+                    if (delta.content.type !== "none") {
+                        const content = msg.content;
+                        let idx = delta.index;
+                        if (idx < 0) {
+                            /* Check if we should be using the last one or making a
+                             * new one. */
+                            if (msg.content.length > 0 &&
+                                (delta.content.type === "thinking" || delta.content.type === "text")) {
+                                idx = msg.content.length - 1;
+                                contentPart = content[idx];
+                                if (contentPart.type !== delta.content.type)
+                                    idx++;
                             }
-                            insertAtCursor(delta.reasoning_content);
+                            else {
+                                idx = msg.content.length;
+                            }
                         }
-                        if (!msg.reasoning_content)
-                            msg.reasoning_content = "";
-                        msg.reasoning_content += delta.reasoning_content;
-                    }
-                    else if (delta.tool_calls) {
-                        for (const tool_call of delta.tool_calls) {
-                            const idx = tool_call.index || ((currentFunctionIdx < 0)
-                                ? 0 : currentFunctionIdx);
-                            msg.tool_calls = msg.tool_calls || [];
-                            while (msg.tool_calls.length <= idx) {
-                                msg.tool_calls.push({
-                                    id: "",
-                                    type: "function",
-                                    function: {
-                                        name: "",
-                                        arguments: ""
-                                    }
+                        // Get up to this part
+                        while (idx > msg.content.length) {
+                            msg.content.push({
+                                type: "thinking",
+                                thinking: ""
+                            });
+                        }
+                        // And possibly append it
+                        if (idx >= msg.content.length) {
+                            if (delta.content.type === "thinking") {
+                                content.push({
+                                    type: "thinking",
+                                    thinking: ""
                                 });
                             }
-                            const tc = msg.tool_calls[idx];
-                            if (typeof tool_call.id === "string")
-                                tc.id += tool_call.id;
-                            if (typeof tool_call.call_id === "string")
-                                tc.call_id += tool_call.call_id;
-                            if (typeof tool_call.function === "object") {
-                                if (typeof tool_call.function.name === "string")
-                                    tc.function.name += tool_call.function.name;
-                                if (typeof tool_call.function.arguments === "string")
-                                    tc.function.arguments += tool_call.function.arguments;
+                            else if (delta.content.type === "text") {
+                                content.push({
+                                    type: "text",
+                                    text: ""
+                                });
                             }
+                            else if (delta.content.type === "tool_use") {
+                                content.push({
+                                    type: "tool_use",
+                                    id: "",
+                                    name: "",
+                                    input: ""
+                                });
+                            }
+                            else {
+                                content.push(delta.content);
+                                /* We've already consumed this content, so don't try to
+                                 * re-append it. */
+                                delta.content = {
+                                    type: "none"
+                                };
+                            }
+                        }
+                        contentPart = content[idx];
+                    }
+                    // Append this delta, whatever it may be
+                    switch (delta.content.type) {
+                        case "thinking":
                             if (conv === currentConversation) {
                                 getCursor();
-                                if (idx !== currentFunctionIdx) {
-                                    // No tool call content yet, so make the box
-                                    const tbox = mkCollapsible("tool-use", `: ${tc.function.name}`);
-                                    box.body.appendChild(tbox.box);
-                                    moveCursor(tbox.body);
+                                let node = cursor$1.parentNode;
+                                let inReasoning = false;
+                                while (node) {
+                                    if (node.classList &&
+                                        node.classList.contains("collapsible-body-reasoning")) {
+                                        inReasoning = true;
+                                        break;
+                                    }
+                                    node = node.parentNode;
                                 }
-                                if (tool_call.function && tool_call.function.arguments)
-                                    insertAtCursor(tool_call.function.arguments, true);
+                                if (!inReasoning) {
+                                    const rbox = mkCollapsible("reasoning");
+                                    box.body.appendChild(rbox.box);
+                                    moveCursor(rbox.body);
+                                }
+                                insertAtCursor(delta.content.thinking);
                             }
-                            currentFunctionIdx = idx;
-                        }
-                    }
-                    else if (delta.content) {
-                        if (conv === currentConversation) {
-                            getCursor();
-                            if (smdNode !== box.body) {
-                                /* There was reasoning, so put the cursor out of the
-                                 * reasoning box */
-                                moveCursor(box.body);
+                            contentPart.thinking +=
+                                delta.content.thinking;
+                            break;
+                        case "tool_use":
+                            {
+                                // We need to detect when we've changed tools by ID
+                                let tc = contentPart;
+                                if (delta.content.id && tc.id &&
+                                    delta.content.id !== tc.id) {
+                                    tc = {
+                                        type: "tool_use",
+                                        id: "",
+                                        name: "",
+                                        input: ""
+                                    };
+                                    msg.content.push(tc);
+                                }
+                                if (delta.content.id)
+                                    tc.id += delta.content.id;
+                                if (delta.content.call_id) {
+                                    tc.call_id = tc.call_id || "";
+                                    tc.call_id += delta.content.call_id;
+                                }
+                                if (delta.content.name)
+                                    tc.name += delta.content.name;
+                                if (delta.content.input)
+                                    tc.input += delta.content.input;
+                                if (conv === currentConversation && tc.name) {
+                                    getCursor();
+                                    if (tc !== currentToolCall) {
+                                        // No tool call content yet, so make the box
+                                        const tbox = mkCollapsible("tool-use", `: ${tc.name}`);
+                                        box.body.appendChild(tbox.box);
+                                        moveCursor(tbox.body);
+                                    }
+                                    if (delta.content.input)
+                                        insertAtCursor(delta.content.input, true);
+                                }
+                                currentToolCall = tc;
+                                break;
                             }
-                            insertAtCursor(delta.content);
-                        }
-                        msg.content += delta.content;
-                    }
-                    else if (delta.content === null || Object.keys(delta).length === 0) {
-                        // Just a keepalive
-                    }
-                    else {
-                        throw Error(JSON.stringify(delta));
+                        case "text":
+                            if (conv === currentConversation) {
+                                getCursor();
+                                if (smdNode !== box.body) {
+                                    /* There was reasoning, so put the cursor out of the
+                                     * reasoning box */
+                                    moveCursor(box.body);
+                                }
+                                insertAtCursor(delta.content.text);
+                            }
+                            contentPart.text +=
+                                delta.content.text;
+                            break;
+                        case "none":
+                            // Introduced by our own system
+                            break;
+                        default:
+                            throw new Error(`Unexpected delta type ${delta.content.type}`);
                     }
                     // Conditionally keep it scrolled
                     if (scrolledToBottom) {
@@ -3155,13 +3549,20 @@ async function completeAssistant(conv) {
     }
     catch (ex) {
         msg.role = "system";
-        msg.content += `\n\nERROR: ${ex}`;
+        msg.content.push({
+            type: "text",
+            text: `\n\nERROR: ${ex}`
+        });
     }
     stop(null);
     setCursor(null);
     if (conv.inProgress) {
-        const msg = conv.inProgress;
+        let msg = conv.inProgress;
         delete conv.inProgress;
+        /* Our deltas always make Anthropic-style messages. Regularize them back to
+         * OpenAI if we're not on the Anthropic API. */
+        if (!settings.useAnthropicAPI.checked)
+            msg = dataFixup([msg], "openai")[0];
         if (forcingName) {
             if (msg.role === "system" || !msg.tool_calls || !msg.tool_calls.length) {
                 /* We were forcing a name and it crashed. Probably the model

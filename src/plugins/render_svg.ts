@@ -68,7 +68,7 @@ async function render_svg(
     const data = await dataP;
 
     // And make it into a message
-    return await fs.saveImage(conv, fsBase, [<iface.MessageContentImage> {
+    return await fs.saveImage(conv, fsBase, [<iface.MessageContentImageOpenAI> {
         type: "image_url",
         image_url: {url: data}
     }]);

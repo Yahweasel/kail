@@ -44,11 +44,43 @@ export interface MessageContentText {
 }
 
 /**
- * Image message content. In practice, image_url.url will always be a data: URL.
+ * Thinking/reasoning message content, used only by the Anthropic API.
  */
-export interface MessageContentImage {
+export interface MessageContentThinking {
+    type: "thinking";
+    thinking: string;
+}
+
+/**
+ * Tool-use content. Used by Anthropic API, not OpenAI API.
+ */
+export interface MessageContentTool {
+    type: "tool_use";
+    id: string;
+    call_id?: string;
+    name: string;
+    input: string;
+}
+
+/**
+ * Image message content (OpenAI format). In practice, image_url.url will always
+ * be a data: URL.
+ */
+export interface MessageContentImageOpenAI {
     type: "image_url";
     image_url: {url: string};
+}
+
+/**
+ * Image message content (Anthropic format). In practice, source.url will always
+ * be a data: URL.
+ */
+export interface MessageContentImageAnthropic {
+    type: "image";
+    source: {
+        type: "url",
+        url: string
+    };
 }
 
 /**
@@ -69,15 +101,40 @@ export interface MessageContentVideo {
     input_video: {url: string};
 }
 
+/**
+ * Pseudo-content, empty, not actually allowed on wire. Used only for deltas.
+ */
+export interface MessageContentNone {
+    type: "none";
+}
 
 /**
  * All valid message types.
  */
 export type MessageContent =
     MessageContentText |
-    MessageContentImage |
+    MessageContentThinking |
+    MessageContentTool |
+    MessageContentImageOpenAI |
+    MessageContentImageAnthropic |
     MessageContentAudio |
     MessageContentVideo;
+
+
+/**
+ * A regularized delta to a message.
+ */
+export interface MessageDelta {
+    /**
+     * Content index to delta. -1 for latest.
+     */
+    index: number;
+
+    /**
+     * Changed content or tool call.
+     */
+    content: MessageContent | MessageContentTool | MessageContentNone;
+}
 
 /**
  * A function call from the AI.

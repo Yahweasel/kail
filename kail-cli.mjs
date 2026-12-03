@@ -71,7 +71,10 @@ async function lossyImage(image) {
         return lossyImageCache.get(image);
     // 1. Convert it to an Image
     const img = new Image();
-    img.src = image.image_url.url;
+    if (image.type === "image_url")
+        img.src = image.image_url.url;
+    else
+        img.src = image.source.url;
     {
         const ok = await new Promise(res => {
             img.onload = () => res(true);
@@ -109,10 +112,22 @@ async function lossyImage(image) {
     //(await tryFormat("image/webp", 0.8)) ||
     (await tryFormat("image/jpeg", 0.9));
     if (ret) {
-        const lossy = {
-            type: "image_url",
-            image_url: { url: ret }
-        };
+        let lossy;
+        if (image.type === "image_url") {
+            lossy = {
+                type: "image_url",
+                image_url: { url: ret }
+            };
+        }
+        else {
+            lossy = {
+                type: "image",
+                source: {
+                    type: "url",
+                    url: ret
+                }
+            };
+        }
         lossyImageCache.set(image, lossy);
         return lossy;
     }
@@ -153,26 +168,28 @@ async function lossyConversation(conv) {
  * metadata, and removes data: URI headers from audio and video data for
  * llama.cpp compatibility.
  * @param conv  Conversation to fix up
+ * @param api  API to use (OpenAI or Anthropic)
  * @returns Copy of conversation with fixed up data URLs
  */
-async function dataFixup(conv) {
+function dataFixup(conv, api) {
     const ret = [];
     for (const c of conv) {
-        if (c.kail_hidden) {
+        if (c.kail_hidden)
             continue;
-        }
         if (typeof c.content === "string") {
-            ret.push(c);
+            let cc = c;
+            ret.push(cc);
             continue;
         }
+        // Modify the content to fit the API
         const cc = {};
         Object.assign(cc, c);
         cc.content = [];
         for (const part of c.content) {
-            const pp = {};
+            let pp = {};
             Object.assign(pp, part);
             delete pp._meta;
-            cc.content.push(pp);
+            // Audio and video is really just meant to be Base64
             if (part.type === "input_audio" ||
                 part.type === "input_video") {
                 let url;
@@ -188,6 +205,41 @@ async function dataFixup(conv) {
                 else
                     pp.input_video = data;
             }
+            // Convert between APIs
+            {
+                if (part.type === "thinking") {
+                    if (typeof cc.reasoning_content !== "string")
+                        cc.reasoning_content = "";
+                    cc.reasoning_content += part.thinking;
+                    continue;
+                }
+                else if (part.type === "tool_use") {
+                    cc.tool_calls = cc.tool_calls || [];
+                    cc.tool_calls.push({
+                        type: "function",
+                        id: part.id,
+                        function: {
+                            name: part.name,
+                            arguments: part.input
+                        }
+                    });
+                    continue;
+                }
+                else if (part.type === "image") {
+                    pp = {
+                        type: "image_url",
+                        image_url: {
+                            url: part.source.url
+                        }
+                    };
+                }
+            }
+            cc.content.push(pp);
+        }
+        // If we just flattened the content down to a single text, replace it
+        if (cc.content.length === 1 &&
+            cc.content[0].type === "text") {
+            cc.content = cc.content[0].text;
         }
         ret.push(cc);
     }
@@ -512,7 +564,7 @@ async function completeAssistant(conv) {
     let inThought = false;
     let currentFunctionIdx = -1;
     try {
-        const inputMessages = await dataFixup(conv.messages);
+        const inputMessages = await dataFixup(conv.messages, "openai");
         // Set up our query with the settings
         const req = {
             model: config.model,

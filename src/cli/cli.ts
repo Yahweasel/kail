@@ -247,7 +247,7 @@ async function completeAssistant(conv: iface.Conversation) {
     let currentFunctionIdx = -1;
 
     try {
-        const inputMessages = await proc.dataFixup(conv.messages);
+        const inputMessages = await proc.dataFixup(conv.messages, "openai");
 
         // Set up our query with the settings
         const req: any = {

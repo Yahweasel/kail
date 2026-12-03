@@ -185,6 +185,9 @@ function chatListBox(id: number, name: string | null): ConversationButton {
         delete conversationNames[id]
         delete conversationButtons[id];
         lf.removeItem(`conv${id}`);
+        const ids = Object.keys(conversationNames).map(x => +x);
+        lf.setItem("conversations", ids);
+        lf.setItem("conversationNames", conversationNames);
 
         // And clear the UI if it's current
         if (ui.currentConversation && ui.currentConversation.id === id)
@@ -358,6 +361,7 @@ onModelChange();
 
 // Other settings
 await settingCheckbox(ui.settings.forceName, "force-name");
+await settingCheckbox(ui.settings.useAnthropicAPI, "use-anthropic-api");
 await settingCheckbox(ui.settings.useBili, "use-bili");
 await settingValue(ui.settings.reqParams, "req-parameters");
 await settingCheckbox(ui.settings.toolsEnabled, "tools-enabled");
