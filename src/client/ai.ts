@@ -37,6 +37,8 @@ KAIL.host = "";
  * @param conv  Conversation to complete
  */
 export async function complete(conv: iface.Conversation) {
+    chats.openConversations[conv.id] = conv;
+
     while (true) {
         if (ui.manualMode)
             break;
@@ -194,6 +196,8 @@ export async function complete(conv: iface.Conversation) {
 
         }
     }
+
+    delete chats.openConversations[conv.id];
 }
 
 /**

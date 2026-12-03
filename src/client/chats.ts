@@ -72,11 +72,22 @@ async function lockConversationNames(
 }
 
 /**
+ * Currently open conversations, in the sense of conversations that are
+ * currently being modified. This is so that we open the currently active
+ * version instead of the stale version in the database.
+ */
+export const openConversations: Record<number, iface.Conversation> =
+    Object.create(null);
+
+/**
  * Get a conversation by id.
  */
 export async function getConversation(
     id: number
 ): Promise<iface.Conversation | null> {
+    if (id in openConversations)
+        return openConversations[id];
+
     if (!(id in conversationNames)) {
         await lockConversationNames(async ()=>{});
         if (!(id in conversationNames))

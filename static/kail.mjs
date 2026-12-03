@@ -2505,9 +2505,17 @@ async function lockConversationNames(criticalSection) {
     });
 }
 /**
+ * Currently open conversations, in the sense of conversations that are
+ * currently being modified. This is so that we open the currently active
+ * version instead of the stale version in the database.
+ */
+const openConversations = Object.create(null);
+/**
  * Get a conversation by id.
  */
 async function getConversation(id) {
+    if (id in openConversations)
+        return openConversations[id];
     if (!(id in conversationNames)) {
         await lockConversationNames(async () => { });
         if (!(id in conversationNames))
@@ -3228,6 +3236,7 @@ KAIL.host = "";
  * @param conv  Conversation to complete
  */
 async function complete(conv) {
+    openConversations[conv.id] = conv;
     while (true) {
         if (manualMode)
             break;
@@ -3364,6 +3373,7 @@ async function complete(conv) {
             break;
         }
     }
+    delete openConversations[conv.id];
 }
 /**
  * Complete an assistant message (call the AI) and handle streaming response.
