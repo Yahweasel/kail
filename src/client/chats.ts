@@ -14,6 +14,8 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+import * as lockf from "lockable-forage";
+
 import { dce } from "./dom";
 import * as events from "./events";
 import * as iface from "./iface";
@@ -27,22 +29,16 @@ declare let localforage: any;
 const lf: any = localforage.createInstance({
     name: "kail"
 });
-
-let maxConversationId = -1;
+const lkf = new lockf.LockableForage(lf);
 
 /**
  * All current conversation names.
  */
-export const conversationNames: Record<number, string | null> =
+export let conversationNames: Record<number, string | null> =
 await (async () => {
     const cvn = <Record<number, string | null>> await lf.getItem("conversationNames");
-    if (cvn) {
-        for (const id in cvn) {
-            if (+id > maxConversationId)
-                maxConversationId = +id;
-        }
+    if (cvn)
         return cvn;
-    }
 
     // No record of conversation names; maybe old-style conversations array
     const cv = <number[] | null> await lf.getItem("conversations");
@@ -52,8 +48,6 @@ await (async () => {
         const cvi = <iface.Conversation> await lf.getItem(`conv${id}`);
         if (!cvi) continue;
         cvi.id = id;
-        if (id > maxConversationId)
-            maxConversationId = id;
         ret[id] = cvi.name || null;
     }
 
@@ -63,9 +57,19 @@ await (async () => {
 })();
 
 /**
- * The cache of conversations that are actually loaded.
+ * Perform an action with locked conversation names.
  */
-const conversationCache: Record<number, iface.Conversation> = Object.create(null);
+async function lockConversationNames(
+    criticalSection: ()=>Promise<unknown>
+): Promise<void> {
+    await lkf.lock("conversationNames", async () => {
+        conversationNames = await lf.getItem("conversationNames");
+        await criticalSection();
+        const ids = Object.keys(conversationNames).map(x => +x);
+        await lf.setItem("conversations", ids);
+        await lf.setItem("conversationNames", conversationNames);
+    });
+}
 
 /**
  * Get a conversation by id.
@@ -73,11 +77,11 @@ const conversationCache: Record<number, iface.Conversation> = Object.create(null
 export async function getConversation(
     id: number
 ): Promise<iface.Conversation | null> {
-    if (id in conversationCache)
-        return conversationCache[id];
-
-    if (!(id in conversationNames))
-        return null;
+    if (!(id in conversationNames)) {
+        await lockConversationNames(async ()=>{});
+        if (!(id in conversationNames))
+            return null;
+    }
 
     return lf.getItem(`conv${id}`);
 }
@@ -182,12 +186,11 @@ function chatListBox(id: number, name: string | null): ConversationButton {
 
         // Remove the conversation
         box.remove();
-        delete conversationNames[id]
         delete conversationButtons[id];
         lf.removeItem(`conv${id}`);
-        const ids = Object.keys(conversationNames).map(x => +x);
-        lf.setItem("conversations", ids);
-        lf.setItem("conversationNames", conversationNames);
+        lockConversationNames(async () => {
+            delete conversationNames[id]
+        });
 
         // And clear the UI if it's current
         if (ui.currentConversation && ui.currentConversation.id === id)
@@ -230,10 +233,9 @@ events.events.addEventListener("conversation.name", (ev: any) => {
     if (conv === ui.currentConversation)
         ui.currentChatTitle.innerText = dispName;
 
-    conversationNames[conv.id] = name;
-    const ids = Object.keys(conversationNames).map(x => +x);
-    lf.setItem("conversations", ids);
-    lf.setItem("conversationNames", conversationNames);
+    lockConversationNames(async () => {
+        conversationNames[conv.id] = name;
+    });
 });
 
 /**
@@ -264,21 +266,26 @@ export async function convPush(conv: iface.Conversation, msg: iface.Message | nu
         conv.messages.push(msg);
 
     if (conv.id < 0) {
-        conv.id = ++maxConversationId;
-        conversationNames[conv.id] = conv.name || null;
+        await lockConversationNames(async () => {
+            let maxConversationId = -1;
+            for (const id in conversationNames) {
+                if (+id > maxConversationId)
+                    maxConversationId = +id;
+            }
 
-        if (ui.currentConversation === conv)
-            ui.currentChatTitle.innerText = conv.name || (conv.id+"");
+            conv.id = maxConversationId + 1;
+            conversationNames[conv.id] = conv.name || null;
 
-        const btn = await convListPush(conv.id, conv.name || null);
-        for (const chat of ui.chatList.children)
-            chat.classList.remove("active");
-        btn.box.classList.add("active");
+            if (ui.currentConversation === conv)
+                ui.currentChatTitle.innerText = conv.name || (conv.id+"");
 
-        const ids = Object.keys(conversationNames).map(x => +x);
-        await lf.setItem("conversations", ids);
-        await lf.setItem("conversationNames", conversationNames);
+            const btn = await convListPush(conv.id, conv.name || null);
+            for (const chat of ui.chatList.children)
+                chat.classList.remove("active");
+            btn.box.classList.add("active");
+        });
     }
+
     await lf.setItem(`conv${conv.id}`, conv);
 }
 
