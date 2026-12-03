@@ -3066,16 +3066,15 @@ async function complete(conv) {
         if (!lastMessage)
             break;
         // Collect tool calls
-        let toolCalls = [];
-        if (typeof lastMessage.content !== "string") {
-            for (const part of lastMessage.content) {
-                if (part.type === "tool_use")
-                    toolCalls.push(part);
+        let toolCalls = null;
+        if (lastMessage.role === "assistant") {
+            toolCalls = [];
+            if (typeof lastMessage.content !== "string") {
+                toolCalls.push.apply(toolCalls, lastMessage.content.filter(x => x.type === "tool_use"));
             }
-        }
-        if (lastMessage.tool_calls) {
-            for (const tc of lastMessage.tool_calls)
-                toolCalls.push(tc);
+            if (lastMessage.tool_calls) {
+                toolCalls.push.apply(toolCalls, lastMessage.tool_calls);
+            }
         }
         if (lastMessage.role === "user" ||
             lastMessage.role === "tool") {
@@ -3083,7 +3082,7 @@ async function complete(conv) {
             if (!await completeAssistant(conv))
                 break;
         }
-        else if (lastMessage.role === "assistant" && toolCalls.length) {
+        else if (toolCalls && toolCalls.length) {
             // Assistant message, but with function calls
             for (const tca of toolCalls) {
                 // Regularize

@@ -46,16 +46,21 @@ export async function complete(conv: iface.Conversation) {
             break;
 
         // Collect tool calls
-        let toolCalls = <(iface.FunctionCall | iface.MessageContentTool)[]> [];
-        if (typeof lastMessage.content !== "string") {
-            for (const part of lastMessage.content) {
-                if (part.type === "tool_use")
-                    toolCalls.push(part);
+        let toolCalls: (iface.FunctionCall | iface.MessageContentTool)[] | null = null;
+        if (lastMessage.role === "assistant") {
+            toolCalls = [];
+            if (typeof lastMessage.content !== "string") {
+                toolCalls.push.apply(
+                    toolCalls,
+                    lastMessage.content.filter(x => x.type === "tool_use")
+                );
             }
-        }
-        if (lastMessage.tool_calls) {
-            for (const tc of lastMessage.tool_calls)
-                toolCalls.push(tc);
+            if (lastMessage.tool_calls) {
+                toolCalls.push.apply(
+                    toolCalls,
+                    lastMessage.tool_calls
+                );
+            }
         }
 
         if (
@@ -66,7 +71,7 @@ export async function complete(conv: iface.Conversation) {
             if (!await completeAssistant(conv))
                 break;
 
-        } else if (lastMessage.role === "assistant" && toolCalls.length) {
+        } else if (toolCalls && toolCalls.length) {
             // Assistant message, but with function calls
             for (const tca of toolCalls) {
                 // Regularize
