@@ -282,10 +282,13 @@ async function completeAssistant(conv: iface.Conversation) {
 
 
     try {
-        const anthropic = ui.settings.useAnthropicAPI.checked;
-        const inputMessages = await proc.dataFixup(
-            conv.messages, anthropic ? "anthropic" : "openai"
-        );
+        const api: iface.AIAPI =
+            ui.settings.useOpenAIAPI.checked ?
+            "openai" :
+            ui.settings.useOpenAIToolsAPI ?
+            "anthropic-ext-tools" :
+            "anthropic";
+        const inputMessages = await proc.dataFixup(conv.messages, api);
 
         // Set up our query with the settings
         const req: any = {
@@ -294,7 +297,7 @@ async function completeAssistant(conv: iface.Conversation) {
             messages: inputMessages
         };
 
-        if (anthropic) {
+        if (api !== "openai") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => ({
@@ -318,19 +321,20 @@ async function completeAssistant(conv: iface.Conversation) {
             KAIL.tools["set_chat_name"].enabled
         ) {
             // Force the AI to set a chat title first
-            req.tool_choice = anthropic
-                ? {"type": "tool", "name": "set_chat_name"} : "required";
+            req.tool_choice = (api === "openai")
+                ? "required"
+                : {"type": "tool", "name": "set_chat_name"};
 
             if (conv.messages.findIndex(x => x.role === "assistant") >= 0) {
                 /* It just used some other tool, so really *force it* to name
                  * the chat */
-                if (anthropic) {
+                if (api === "openai") {
                     req.tools = req.tools.filter(
-                        (x: any) => x.name === "set_chat_name"
+                        (x: any) => x.function.name === "set_chat_name"
                     );
                 } else {
                     req.tools = req.tools.filter(
-                        (x: any) => x.function.name === "set_chat_name"
+                        (x: any) => x.name === "set_chat_name"
                     );
                 }
                 req.thinking_budget_tokens =
@@ -367,7 +371,7 @@ async function completeAssistant(conv: iface.Conversation) {
             },
             body: JSON.stringify(req)
         };
-        const apiTarget = anthropic ? "messages" : "chat/completions";
+        const apiTarget = (api === "openai") ? "chat/completions" : "messages";
         let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
 
         if (f.status === 413 /* content too large */) {
@@ -607,7 +611,7 @@ async function completeAssistant(conv: iface.Conversation) {
 
         /* Our deltas always make Anthropic-style messages. Regularize them back to
          * OpenAI if we're not on the Anthropic API. */
-        if (!ui.settings.useAnthropicAPI.checked)
+        if (ui.settings.useOpenAIAPI.checked)
             msg = proc.dataFixup([msg], "openai")[0];
 
         if (forcingName) {

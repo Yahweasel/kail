@@ -2042,9 +2042,13 @@ const settings = {
      */
     forceName: gebi("cfg-force-name"),
     /**
-     * Use the Anthropic API.
+     * Use the OpenAI API.
      */
-    useAnthropicAPI: gebi("cfg-use-anthropic-api"),
+    useOpenAIAPI: gebi("cfg-use-openai-api"),
+    /**
+     * Externalize tools like OpenAI even when using Anthropic.
+     */
+    useOpenAIToolsAPI: gebi("cfg-use-openai-tools-api"),
     /**
      * Use bili proxy.
      */
@@ -2772,7 +2776,8 @@ if (!settings.model.value)
 onModelChange();
 // Other settings
 await settingCheckbox(settings.forceName, "force-name");
-await settingCheckbox(settings.useAnthropicAPI, "use-anthropic-api");
+await settingCheckbox(settings.useOpenAIAPI, "use-openai-api");
+await settingCheckbox(settings.useOpenAIToolsAPI, "use-openai-tools-api");
 await settingCheckbox(settings.useBili, "use-bili");
 await settingValue(settings.reqParams, "req-parameters");
 await settingCheckbox(settings.toolsEnabled, "tools-enabled");
@@ -2980,8 +2985,9 @@ function dataFixup(conv, api) {
         if (typeof c.content === "string") {
             let cc = c;
             // Perhaps lift reasoning content
-            if (api === "anthropic" &&
-                (c.reasoning_content || c.tool_calls)) {
+            if ((api === "anthropic" &&
+                (c.reasoning_content || c.tool_calls)) || (api === "anthropic-ext-tools" &&
+                c.reasoning_content)) {
                 cc = {
                     role: c.role,
                     content: [{
@@ -2997,7 +3003,7 @@ function dataFixup(conv, api) {
                     });
                 }
                 // Lift tool calls
-                if (c.tool_calls) {
+                if (api === "anthropic" && c.tool_calls) {
                     for (const tc of c.tool_calls) {
                         cc.content.push({
                             type: "tool_use",
@@ -3015,7 +3021,9 @@ function dataFixup(conv, api) {
         const cc = {};
         Object.assign(cc, c);
         cc.content = [];
-        if (api === "anthropic" && c.reasoning_content) {
+        if (cc.tool_calls)
+            cc.tool_calls = cc.tool_calls.slice(0);
+        if (api !== "openai" && c.reasoning_content) {
             cc.content.push({
                 type: "thinking",
                 thinking: c.reasoning_content
@@ -3071,14 +3079,33 @@ function dataFixup(conv, api) {
                     };
                 }
             }
-            else if (api === "anthropic") {
+            else { // anthropic
                 if (part.type === "tool_use") {
-                    pp = {
-                        type: "tool_use",
-                        id: part.id,
-                        name: part.name,
-                        input: JSON.parse(part.input)
-                    };
+                    if (api === "anthropic-ext-tools") {
+                        cc.tool_calls = cc.tool_calls || [];
+                        const tc = {
+                            type: "function",
+                            id: part.id,
+                            function: {
+                                name: part.name,
+                                arguments: part.input
+                            }
+                        };
+                        if (part.call_id)
+                            tc.call_id = part.call_id;
+                        cc.tool_calls.push(tc);
+                        continue;
+                    }
+                    else {
+                        pp = {
+                            type: "tool_use",
+                            id: part.id,
+                            name: part.name,
+                            input: JSON.parse(part.input)
+                        };
+                        if (part.call_id)
+                            pp.call_id = part.call_id;
+                    }
                 }
                 else if (part.type === "image_url") {
                     pp = {
@@ -3478,15 +3505,19 @@ async function completeAssistant(conv) {
         messages.scrollTop = messages.scrollHeight;
     }
     try {
-        const anthropic = settings.useAnthropicAPI.checked;
-        const inputMessages = await dataFixup(conv.messages, anthropic ? "anthropic" : "openai");
+        const api = settings.useOpenAIAPI.checked ?
+            "openai" :
+            settings.useOpenAIToolsAPI ?
+                "anthropic-ext-tools" :
+                "anthropic";
+        const inputMessages = await dataFixup(conv.messages, api);
         // Set up our query with the settings
         const req = {
             model: KAIL.model,
             stream: true,
             messages: inputMessages
         };
-        if (anthropic) {
+        if (api !== "openai") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => ({
@@ -3507,16 +3538,17 @@ async function completeAssistant(conv) {
             KAIL.tools["set_chat_name"] &&
             KAIL.tools["set_chat_name"].enabled) {
             // Force the AI to set a chat title first
-            req.tool_choice = anthropic
-                ? { "type": "tool", "name": "set_chat_name" } : "required";
+            req.tool_choice = (api === "openai")
+                ? "required"
+                : { "type": "tool", "name": "set_chat_name" };
             if (conv.messages.findIndex(x => x.role === "assistant") >= 0) {
                 /* It just used some other tool, so really *force it* to name
                  * the chat */
-                if (anthropic) {
-                    req.tools = req.tools.filter((x) => x.name === "set_chat_name");
+                if (api === "openai") {
+                    req.tools = req.tools.filter((x) => x.function.name === "set_chat_name");
                 }
                 else {
-                    req.tools = req.tools.filter((x) => x.function.name === "set_chat_name");
+                    req.tools = req.tools.filter((x) => x.name === "set_chat_name");
                 }
                 req.thinking_budget_tokens =
                     req.reasoning_budget_tokens =
@@ -3548,7 +3580,7 @@ async function completeAssistant(conv) {
             },
             body: JSON.stringify(req)
         };
-        const apiTarget = anthropic ? "messages" : "chat/completions";
+        const apiTarget = (api === "openai") ? "chat/completions" : "messages";
         let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         if (f.status === 413 /* content too large */) {
             // Try lossy
@@ -3767,7 +3799,7 @@ async function completeAssistant(conv) {
         delete conv.inProgress;
         /* Our deltas always make Anthropic-style messages. Regularize them back to
          * OpenAI if we're not on the Anthropic API. */
-        if (!settings.useAnthropicAPI.checked)
+        if (settings.useOpenAIAPI.checked)
             msg = dataFixup([msg], "openai")[0];
         if (forcingName) {
             if (msg.role === "system" || !msg.tool_calls || !msg.tool_calls.length) {

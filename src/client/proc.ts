@@ -152,7 +152,7 @@ export async function lossyConversation(conv: iface.Message[]): Promise<iface.Me
  * @returns Copy of conversation with fixed up data URLs
  */
 export function dataFixup(
-    conv: iface.Message[], api: "openai" | "anthropic"
+    conv: iface.Message[], api: iface.AIAPI
 ): iface.Message[] {
     const ret: iface.Message[] = [];
 
@@ -165,8 +165,13 @@ export function dataFixup(
 
             // Perhaps lift reasoning content
             if (
-                api === "anthropic" &&
-                (c.reasoning_content || c.tool_calls)
+                (
+                    api === "anthropic" &&
+                    (c.reasoning_content || c.tool_calls)
+                ) || (
+                    api === "anthropic-ext-tools" &&
+                    c.reasoning_content
+                )
             ) {
                 cc = {
                     role: c.role,
@@ -185,7 +190,7 @@ export function dataFixup(
                 }
 
                 // Lift tool calls
-                if (c.tool_calls) {
+                if (api === "anthropic" && c.tool_calls) {
                     for (const tc of c.tool_calls) {
                         (<iface.MessageContent[]> cc.content).push({
                             type: "tool_use",
@@ -206,8 +211,10 @@ export function dataFixup(
         const cc: iface.Message = <any> {};
         Object.assign(cc, c);
         cc.content = [];
+        if (cc.tool_calls)
+            cc.tool_calls = cc.tool_calls.slice(0);
 
-        if (api === "anthropic" && c.reasoning_content) {
+        if (api !== "openai" && c.reasoning_content) {
             cc.content.push(<any> {
                 type: "thinking",
                 thinking: c.reasoning_content
@@ -270,14 +277,34 @@ export function dataFixup(
 
                 }
 
-            } else if (api === "anthropic") {
+            } else { // anthropic
                 if (part.type === "tool_use") {
-                    pp = {
-                        type: "tool_use",
-                        id: part.id,
-                        name: part.name,
-                        input: JSON.parse(part.input)
-                    };
+                    if (api === "anthropic-ext-tools") {
+                        cc.tool_calls = cc.tool_calls || [];
+                        const tc = <iface.FunctionCall> {
+                            type: "function",
+                            id: part.id,
+                            function: {
+                                name: part.name,
+                                arguments: part.input
+                            }
+                        };
+                        if (part.call_id)
+                            tc.call_id = part.call_id;
+                        cc.tool_calls.push(tc);
+                        continue;
+
+                    } else {
+                        pp = {
+                            type: "tool_use",
+                            id: part.id,
+                            name: part.name,
+                            input: JSON.parse(part.input)
+                        };
+                        if (part.call_id)
+                            pp.call_id = part.call_id;
+
+                    }
 
                 } else if (part.type === "image_url") {
                     pp = {

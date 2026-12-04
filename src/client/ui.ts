@@ -166,9 +166,14 @@ export const settings = {
     forceName: <HTMLInputElement> gebi("cfg-force-name")!,
 
     /**
-     * Use the Anthropic API.
+     * Use the OpenAI API.
      */
-    useAnthropicAPI: <HTMLInputElement> gebi("cfg-use-anthropic-api")!,
+    useOpenAIAPI: <HTMLInputElement> gebi("cfg-use-openai-api")!,
+
+    /**
+     * Externalize tools like OpenAI even when using Anthropic.
+     */
+    useOpenAIToolsAPI: <HTMLInputElement> gebi("cfg-use-openai-tools-api")!,
 
     /**
      * Use bili proxy.

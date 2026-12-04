@@ -404,7 +404,8 @@ onModelChange();
 
 // Other settings
 await settingCheckbox(ui.settings.forceName, "force-name");
-await settingCheckbox(ui.settings.useAnthropicAPI, "use-anthropic-api");
+await settingCheckbox(ui.settings.useOpenAIAPI, "use-openai-api");
+await settingCheckbox(ui.settings.useOpenAIToolsAPI, "use-openai-tools-api");
 await settingCheckbox(ui.settings.useBili, "use-bili");
 await settingValue(ui.settings.reqParams, "req-parameters");
 await settingCheckbox(ui.settings.toolsEnabled, "tools-enabled");

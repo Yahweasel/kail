@@ -185,6 +185,8 @@ function dataFixup(conv, api) {
         const cc = {};
         Object.assign(cc, c);
         cc.content = [];
+        if (cc.tool_calls)
+            cc.tool_calls = cc.tool_calls.slice(0);
         for (const part of c.content) {
             let pp = {};
             Object.assign(pp, part);
