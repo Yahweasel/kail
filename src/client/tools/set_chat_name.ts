@@ -31,7 +31,7 @@ async function set_chat_name(chat: iface.Conversation, args: string) {
     const obj = JSON.parse(args);
     chat.name = obj.name;
     events.dispatch("conversation.name", {conv: chat});
-    return "";
+    return `Chat name set to ${JSON.stringify(chat.name)}`;
 }
 
 KAIL.registerToolGroup("kail", "KAIL");
