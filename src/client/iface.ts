@@ -15,12 +15,9 @@
  */
 
 /**
- * KAIL supports two APIs: OpenAI and Anthropic. In addition, it can use
- * Anthropic-style mostly but with tool calls externalized like in OpenAI,
- * because some intermediate software (namely bili) needs that.
+ * KAIL supports two APIs: OpenAI and Anthropic.
  */
-export type AIAPI =
-    "openai" | "anthropic" | "anthropic-ext-tools";
+export type AIAPI = "openai" | "anthropic";
 
 /**
  * The core of everything: a message.

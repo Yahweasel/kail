@@ -171,11 +171,6 @@ export const settings = {
     useOpenAIAPI: <HTMLInputElement> gebi("cfg-use-openai-api")!,
 
     /**
-     * Externalize tools like OpenAI even when using Anthropic.
-     */
-    useOpenAIToolsAPI: <HTMLInputElement> gebi("cfg-use-openai-tools-api")!,
-
-    /**
      * Use bili proxy.
      */
     useBili: <HTMLInputElement> gebi("cfg-use-bili")!,

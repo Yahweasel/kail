@@ -2046,10 +2046,6 @@ const settings = {
      */
     useOpenAIAPI: gebi("cfg-use-openai-api"),
     /**
-     * Externalize tools like OpenAI even when using Anthropic.
-     */
-    useOpenAIToolsAPI: gebi("cfg-use-openai-tools-api"),
-    /**
      * Use bili proxy.
      */
     useBili: gebi("cfg-use-bili"),
@@ -2777,7 +2773,6 @@ onModelChange();
 // Other settings
 await settingCheckbox(settings.forceName, "force-name");
 await settingCheckbox(settings.useOpenAIAPI, "use-openai-api");
-await settingCheckbox(settings.useOpenAIToolsAPI, "use-openai-tools-api");
 await settingCheckbox(settings.useBili, "use-bili");
 await settingValue(settings.reqParams, "req-parameters");
 await settingCheckbox(settings.toolsEnabled, "tools-enabled");
@@ -2985,9 +2980,7 @@ function dataFixup(conv, api) {
         if (typeof c.content === "string") {
             let cc = c;
             // Perhaps lift reasoning content
-            if ((api === "anthropic" &&
-                (c.reasoning_content || c.tool_calls)) || (api === "anthropic-ext-tools" &&
-                c.reasoning_content)) {
+            if (api === "anthropic" && (c.reasoning_content || c.tool_calls)) {
                 cc = {
                     role: c.role,
                     content: [{
@@ -3023,7 +3016,7 @@ function dataFixup(conv, api) {
         cc.content = [];
         if (cc.tool_calls)
             cc.tool_calls = cc.tool_calls.slice(0);
-        if (api !== "openai" && c.reasoning_content) {
+        if (api === "anthropic" && c.reasoning_content) {
             cc.content.push({
                 type: "thinking",
                 thinking: c.reasoning_content
@@ -3081,31 +3074,12 @@ function dataFixup(conv, api) {
             }
             else { // anthropic
                 if (part.type === "tool_use") {
-                    if (api === "anthropic-ext-tools") {
-                        cc.tool_calls = cc.tool_calls || [];
-                        const tc = {
-                            type: "function",
-                            id: part.id,
-                            function: {
-                                name: part.name,
-                                arguments: part.input
-                            }
-                        };
-                        if (part.call_id)
-                            tc.call_id = part.call_id;
-                        cc.tool_calls.push(tc);
-                        continue;
-                    }
-                    else {
-                        pp = {
-                            type: "tool_use",
-                            id: part.id,
-                            name: part.name,
-                            input: JSON.parse(part.input)
-                        };
-                        if (part.call_id)
-                            pp.call_id = part.call_id;
-                    }
+                    pp = {
+                        type: "tool_use",
+                        id: part.id,
+                        name: part.name,
+                        input: JSON.parse(part.input)
+                    };
                 }
                 else if (part.type === "image_url") {
                     pp = {
@@ -3446,6 +3420,7 @@ async function completeAssistant(conv) {
     let smdNode = null;
     let smdRender = null;
     let smdParser = null;
+    let toolCalls = [];
     let currentToolCall = null;
     let forcingName = false;
     function customCursor(f) {
@@ -3505,11 +3480,8 @@ async function completeAssistant(conv) {
         messages.scrollTop = messages.scrollHeight;
     }
     try {
-        const api = settings.useOpenAIAPI.checked ?
-            "openai" :
-            settings.useOpenAIToolsAPI ?
-                "anthropic-ext-tools" :
-                "anthropic";
+        const api = settings.useOpenAIAPI.checked
+            ? "openai" : "anthropic";
         const inputMessages = await dataFixup(conv.messages, api);
         // Set up our query with the settings
         const req = {
@@ -3517,7 +3489,7 @@ async function completeAssistant(conv) {
             stream: true,
             messages: inputMessages
         };
-        if (api !== "openai") {
+        if (api === "anthropic") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => ({
@@ -3527,11 +3499,13 @@ async function completeAssistant(conv) {
             }));
             req.max_tokens = 1024 * 1024 * 1024;
         }
-        else {
+        else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => x.schema);
         }
+        else
+            throw Error("unreachable");
         // Force naming
         if (!conv.name &&
             settings.forceName.checked &&
@@ -3626,15 +3600,19 @@ async function completeAssistant(conv) {
                     const scrolledToBottom = messages.scrollHeight -
                         messages.scrollTop -
                         messages.clientHeight <= 4;
+                    // Get out the current content part
                     let contentPart;
-                    if (delta.content.type !== "none") {
+                    if (delta.content.type !== "none" &&
+                        (api !== "openai" || delta.content.type !== "tool_use")) {
                         const content = msg.content;
                         let idx = delta.index;
                         if (idx < 0) {
                             /* Check if we should be using the last one or making a
                              * new one. */
                             if (msg.content.length > 0 &&
-                                (delta.content.type === "thinking" || delta.content.type === "text")) {
+                                (delta.content.type === "thinking" ||
+                                    delta.content.type === "text" ||
+                                    delta.content.type === "tool_use")) {
                                 idx = msg.content.length - 1;
                                 contentPart = content[idx];
                                 if (contentPart.type !== delta.content.type)
@@ -3711,8 +3689,42 @@ async function completeAssistant(conv) {
                             break;
                         case "tool_use":
                             {
-                                // We need to detect when we've changed tools by ID
+                                // For tool use we need to do our own selection
                                 let tc = contentPart;
+                                if (api === "openai") {
+                                    if (delta.index < 0 && delta.content.id) {
+                                        // Try to find it by ID
+                                        for (let tcidx = 0; tcidx < toolCalls.length; tcidx++) {
+                                            if (toolCalls[tcidx].id === delta.content.id) {
+                                                delta.index = tcidx;
+                                                break;
+                                            }
+                                        }
+                                        if (delta.index < 0) {
+                                            // Didn't find it, make a new one
+                                            delta.index = toolCalls.length;
+                                        }
+                                    }
+                                    if (delta.index < 0) {
+                                        // Use the most recent one or start fresh
+                                        if (toolCalls.length)
+                                            delta.index = toolCalls.length - 1;
+                                        else
+                                            delta.index = 0;
+                                    }
+                                    while (delta.index >= toolCalls.length) {
+                                        tc = {
+                                            type: "tool_use",
+                                            id: "",
+                                            name: "",
+                                            input: ""
+                                        };
+                                        toolCalls.push(tc);
+                                        msg.content.push(tc);
+                                    }
+                                    tc = toolCalls[delta.index];
+                                }
+                                // We need to detect when we've changed tools by ID
                                 if (delta.content.id && tc.id &&
                                     delta.content.id !== tc.id) {
                                     tc = {

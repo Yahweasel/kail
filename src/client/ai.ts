@@ -216,6 +216,7 @@ async function completeAssistant(conv: iface.Conversation) {
     let smdNode: HTMLElement | null = null;
     let smdRender: smd.Default_Renderer | null = null;
     let smdParser: smd.Parser | null = null;
+    let toolCalls: iface.MessageContentTool[] = [];
     let currentToolCall: iface.MessageContentTool | null = null;
     let forcingName = false;
 
@@ -282,12 +283,8 @@ async function completeAssistant(conv: iface.Conversation) {
 
 
     try {
-        const api: iface.AIAPI =
-            ui.settings.useOpenAIAPI.checked ?
-            "openai" :
-            ui.settings.useOpenAIToolsAPI ?
-            "anthropic-ext-tools" :
-            "anthropic";
+        const api: iface.AIAPI = ui.settings.useOpenAIAPI.checked
+            ? "openai" : "anthropic";
         const inputMessages = await proc.dataFixup(conv.messages, api);
 
         // Set up our query with the settings
@@ -297,7 +294,7 @@ async function completeAssistant(conv: iface.Conversation) {
             messages: inputMessages
         };
 
-        if (api !== "openai") {
+        if (api === "anthropic") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => ({
@@ -307,11 +304,11 @@ async function completeAssistant(conv: iface.Conversation) {
                 }));
 
             req.max_tokens = 1024*1024*1024;
-        } else {
+        } else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.enabled)
                 .map(x => x.schema);
-        }
+        } else throw Error("unreachable");
 
         // Force naming
         if (
@@ -417,8 +414,12 @@ async function completeAssistant(conv: iface.Conversation) {
                     ui.messages.scrollTop -
                     ui.messages.clientHeight <= 4;
 
+                // Get out the current content part
                 let contentPart: iface.MessageContent;
-                if (delta.content.type !== "none") {
+                if (
+                    delta.content.type !== "none" &&
+                    (api !== "openai" || delta.content.type !== "tool_use")
+                ) {
                     const content = <iface.MessageContent[]> msg.content;
 
                     let idx = delta.index;
@@ -427,7 +428,11 @@ async function completeAssistant(conv: iface.Conversation) {
                          * new one. */
                         if (
                             msg.content.length > 0 &&
-                            (delta.content.type === "thinking" || delta.content.type === "text")
+                            (
+                                delta.content.type === "thinking" ||
+                                delta.content.type === "text" ||
+                                delta.content.type === "tool_use"
+                            )
                         ) {
                             idx = msg.content.length - 1;
                             contentPart = content[idx];
@@ -514,8 +519,46 @@ async function completeAssistant(conv: iface.Conversation) {
 
                     case "tool_use":
                     {
-                        // We need to detect when we've changed tools by ID
+                        // For tool use we need to do our own selection
                         let tc = <iface.MessageContentTool> contentPart!;
+                        if (api === "openai") {
+                            if (delta.index < 0 && delta.content.id) {
+                                // Try to find it by ID
+                                for (let tcidx = 0; tcidx < toolCalls.length; tcidx++) {
+                                    if (toolCalls[tcidx].id === delta.content.id) {
+                                        delta.index = tcidx;
+                                        break;
+                                    }
+                                }
+
+                                if (delta.index < 0) {
+                                    // Didn't find it, make a new one
+                                    delta.index = toolCalls.length;
+                                }
+                            }
+
+                            if (delta.index < 0) {
+                                // Use the most recent one or start fresh
+                                if (toolCalls.length)
+                                    delta.index = toolCalls.length - 1;
+                                else
+                                    delta.index = 0;
+                            }
+
+                            while (delta.index >= toolCalls.length) {
+                                tc = {
+                                    type: "tool_use",
+                                    id: "",
+                                    name: "",
+                                    input: ""
+                                };
+                                toolCalls.push(tc);
+                                (<iface.MessageContent[]> msg.content).push(tc);
+                            }
+                            tc = toolCalls[delta.index];
+                        }
+
+                        // We need to detect when we've changed tools by ID
                         if (
                             delta.content.id && tc.id &&
                             delta.content.id !== tc.id

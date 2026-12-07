@@ -164,15 +164,7 @@ export function dataFixup(
             let cc = c;
 
             // Perhaps lift reasoning content
-            if (
-                (
-                    api === "anthropic" &&
-                    (c.reasoning_content || c.tool_calls)
-                ) || (
-                    api === "anthropic-ext-tools" &&
-                    c.reasoning_content
-                )
-            ) {
+            if (api === "anthropic" && (c.reasoning_content || c.tool_calls)) {
                 cc = {
                     role: c.role,
                     content: [{
@@ -214,7 +206,7 @@ export function dataFixup(
         if (cc.tool_calls)
             cc.tool_calls = cc.tool_calls.slice(0);
 
-        if (api !== "openai" && c.reasoning_content) {
+        if (api === "anthropic" && c.reasoning_content) {
             cc.content.push(<any> {
                 type: "thinking",
                 thinking: c.reasoning_content
@@ -279,32 +271,12 @@ export function dataFixup(
 
             } else { // anthropic
                 if (part.type === "tool_use") {
-                    if (api === "anthropic-ext-tools") {
-                        cc.tool_calls = cc.tool_calls || [];
-                        const tc = <iface.FunctionCall> {
-                            type: "function",
-                            id: part.id,
-                            function: {
-                                name: part.name,
-                                arguments: part.input
-                            }
-                        };
-                        if (part.call_id)
-                            tc.call_id = part.call_id;
-                        cc.tool_calls.push(tc);
-                        continue;
-
-                    } else {
-                        pp = {
-                            type: "tool_use",
-                            id: part.id,
-                            name: part.name,
-                            input: JSON.parse(part.input)
-                        };
-                        if (part.call_id)
-                            pp.call_id = part.call_id;
-
-                    }
+                    pp = {
+                        type: "tool_use",
+                        id: part.id,
+                        name: part.name,
+                        input: JSON.parse(part.input)
+                    };
 
                 } else if (part.type === "image_url") {
                     pp = {
