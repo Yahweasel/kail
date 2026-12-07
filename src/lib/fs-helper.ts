@@ -86,6 +86,141 @@ function baseFile(base: string, file: string): string {
 }
 
 /**
+ * MCP filesystem functions, of two allowable forms.
+ */
+interface MCPFilesystem {
+    readFile: (path: string) => Promise<string | null>;
+    writeFile: (path: string, data: string) => Promise<unknown>
+    listAllowedDirectories: () => Promise<string[]>;
+    listDirectory: (path: string) => Promise<string[]>;
+    createDirectory: (path: string) => Promise<unknown>;
+}
+
+/**
+ * Get the MCP filesystem.
+ */
+function getMCPFilesystem() : MCPFilesystem | null {
+    // Try the official MCP filesystem
+    if (
+        KAIL.tools.read_file &&
+        KAIL.tools.write_file &&
+        KAIL.tools.list_allowed_directories &&
+        KAIL.tools.list_directory &&
+        KAIL.tools.create_directory
+    ) {
+        return {
+            readFile: async path => {
+                const cont = toolString(await KAIL.tools.read_file.function(
+                    <any> null, JSON.stringify({path})
+                ));
+                if (/^error:/i.test(cont))
+                    return null;
+                return cont;
+
+            },
+            writeFile: (path, content) => {
+                return KAIL.tools.write_file.function(
+                    <any> null, JSON.stringify({path, content})
+                );
+            },
+            listAllowedDirectories: async () => {
+                const res = toolString(await KAIL.tools.list_allowed_directories.function(
+                    <any> null, "{}"
+                ));
+                return res.split("\n").filter(x => x.startsWith("/"));
+            },
+            listDirectory: async path => {
+                const cont = toolString(await KAIL.tools.list_directory.function(
+                    <any> null, JSON.stringify({path})
+                ));
+                const ret: string[] = [];
+                for (const line of cont.split("\n")) {
+                    const parts = /^\[[^\]]*\] (.*)/.exec(line);
+                    if (!parts)
+                        continue;
+                    ret.push(parts[1]);
+                }
+                return ret;
+            },
+            createDirectory: path => {
+                return KAIL.tools.create_directory.function(
+                    <any> null, JSON.stringify({path})
+                );
+            }
+        };
+    }
+
+    // Also support j0hanz filesystem
+    if (
+        KAIL.tools.read &&
+        KAIL.tools.create &&
+        KAIL.tools.list_roots &&
+        KAIL.tools.list
+    ) {
+        return {
+            readFile: async path => {
+                const cont = toolString(await KAIL.tools.read.function(
+                    <any> null, JSON.stringify({path})
+                ));
+                if (/^[A-Z_]*:/.test(cont))
+                    return null;
+                return cont;
+            },
+            writeFile: (path, content) => {
+                return KAIL.tools.create.function(
+                    <any> null, JSON.stringify({
+                        files: [{
+                            path, content,
+                            overwrite: true
+                        }]
+                    })
+                );
+            },
+            listAllowedDirectories: async () => {
+                const res = toolString(await KAIL.tools.list_roots.function(
+                    <any> null, "{}"
+                ));
+                try {
+                    return JSON.parse(res).roots || [];
+                } catch (_) {
+                    return [];
+                }
+            },
+            listDirectory: async path => {
+                const res = toolString(await KAIL.tools.list.function(
+                    <any> null, JSON.stringify({
+                        path, maxEntries: 20000
+                    })
+                ));
+                const ret: string[] = [];
+                for (const line of res) {
+                    const parts = /^└── (.*)/.exec(line);
+                    if (!parts)
+                        continue;
+                    ret.push(parts[1]);
+                }
+                return ret;
+            },
+            createDirectory: path => {
+                return KAIL.tools.create.function(
+                    <any> null, JSON.stringify({
+                        directories: [path]
+                    })
+                );
+            }
+        };
+    }
+
+
+    return null;
+}
+
+/**
+ * MCP filesystem to use.
+ */
+export let mcpFilesystem: MCPFilesystem | null = null;
+
+/**
  * Filesystem base to use for non-FS tools.
  */
 export let filesystemBase: string | null = null;
@@ -98,19 +233,10 @@ export let filesystemBase: string | null = null;
             : "../client/mcp.mjs";
         // @ts-ignore
         await import(mcp);
-        if (
-            KAIL.tools.read_file &&
-            KAIL.tools.write_file &&
-            KAIL.tools.list_allowed_directories &&
-            KAIL.tools.list_directory &&
-            KAIL.tools.create_directory
-        ) {
+        mcpFilesystem = getMCPFilesystem();
+        if (mcpFilesystem) {
             // Check where we're allowed
-            const res = toolString(await KAIL.tools.list_allowed_directories.function(
-                <any> null, "{}"
-            ));
-            const allowed = res.split("\n").filter(x => x.startsWith("/"));
-
+            const allowed = await mcpFilesystem.listAllowedDirectories();
             if (allowed.length)
                 filesystemBase = allowed[0];
         }
@@ -125,9 +251,7 @@ export async function getFilesystemBase(name: string): Promise<string> {
         return `/${name}`;
 
     const base = `${filesystemBase}/${name}`;
-    await KAIL.tools.create_directory.function(
-        <any> null, JSON.stringify({path: base})
-    );
+    await mcpFilesystem!.createDirectory(base);
 
     return base;
 }
@@ -144,7 +268,7 @@ export async function readFile(
 ): Promise<string | null> {
     file = baseFile(base, file);
 
-    if (!filesystemBase) {
+    if (!mcpFilesystem || !filesystemBase) {
         // No real filesystem, check the history
         for (let mi = conv.messages.length - 1; mi >= 0; mi--) {
             const msg = conv.messages[mi];
@@ -156,12 +280,7 @@ export async function readFile(
         return null;
     }
 
-    const cont = toolString(await KAIL.tools.read_file.function(
-        <any> null, JSON.stringify({path: file})
-    ));
-    if (/^error:/i.test(cont))
-        return null;
-    return cont;
+    return mcpFilesystem.readFile(file);
 }
 
 /**
@@ -185,7 +304,7 @@ export async function writeFile(
 
     const out = expandMessage(msg);
 
-    if (!filesystemBase) {
+    if (!mcpFilesystem || !filesystemBase) {
         // Pseudo-FS, put it in _meta
         out.meta = out.meta || {};
         out.meta.fs = {};
@@ -193,9 +312,7 @@ export async function writeFile(
 
     } else {
         // Real FS
-        await KAIL.tools.write_file.function(
-            <any> null, JSON.stringify({path: file, content: data})
-        );
+        await mcpFilesystem.writeFile(file, data);
 
     }
 
@@ -219,11 +336,12 @@ export async function listDir(
 ): Promise<string[]> {
     dir = baseFile(base, dir);
 
-    const ret: string[] = [];
+    let ret: string[];
 
-    if (!filesystemBase) {
+    if (!mcpFilesystem || !filesystemBase) {
         // Pseudo-FS
         const dirSlash = `${dir}/`;
+        ret = [];
         for (const msg of conv.messages) {
             if (!msg._meta || !msg._meta.fs)
                 continue;
@@ -236,15 +354,7 @@ export async function listDir(
 
     } else {
         // Real FS
-        const cont = toolString(await KAIL.tools.list_directory.function(
-            <any> null, JSON.stringify({path: dir})
-        ));
-        for (const line of cont.split("\n")) {
-            const parts = /^\[[^\]]*\] (.*)/.exec(line);
-            if (!parts)
-                continue;
-            ret.push(parts[1]);
-        }
+        ret = await mcpFilesystem.listDirectory(dir);
 
     }
 
