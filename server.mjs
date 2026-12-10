@@ -1,3 +1,5 @@
+#!/usr/bin/env node
+
 import * as fs from 'fs/promises';
 import * as crypto from 'crypto';
 import * as http from 'http';

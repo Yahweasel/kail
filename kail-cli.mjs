@@ -1,3 +1,5 @@
+#!/usr/bin/env node
+
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
@@ -178,6 +180,34 @@ function dataFixup(conv, api) {
             continue;
         if (typeof c.content === "string") {
             let cc = c;
+            // Perhaps lift reasoning content
+            if (api === "anthropic" && (c.reasoning_content || c.tool_calls)) {
+                cc = {
+                    role: c.role,
+                    content: [{
+                            type: "text",
+                            text: c.content
+                        }]
+                };
+                // Lift reasoning
+                if (c.reasoning_content) {
+                    cc.content.unshift({
+                        type: "thinking",
+                        thinking: c.reasoning_content
+                    });
+                }
+                // Lift tool calls
+                if (api === "anthropic" && c.tool_calls) {
+                    for (const tc of c.tool_calls) {
+                        cc.content.push({
+                            type: "tool_use",
+                            id: tc.id,
+                            name: tc.function.name,
+                            input: tc.function.arguments
+                        });
+                    }
+                }
+            }
             ret.push(cc);
             continue;
         }
@@ -187,6 +217,13 @@ function dataFixup(conv, api) {
         cc.content = [];
         if (cc.tool_calls)
             cc.tool_calls = cc.tool_calls.slice(0);
+        if (api === "anthropic" && c.reasoning_content) {
+            cc.content.push({
+                type: "thinking",
+                thinking: c.reasoning_content
+            });
+            delete cc.reasoning_content;
+        }
         for (const part of c.content) {
             let pp = {};
             Object.assign(pp, part);
@@ -208,7 +245,7 @@ function dataFixup(conv, api) {
                     pp.input_video = data;
             }
             // Convert between APIs
-            {
+            if (api === "openai") {
                 if (part.type === "thinking") {
                     if (typeof cc.reasoning_content !== "string")
                         cc.reasoning_content = "";
@@ -236,7 +273,38 @@ function dataFixup(conv, api) {
                     };
                 }
             }
+            else { // anthropic
+                if (part.type === "tool_use") {
+                    pp = {
+                        type: "tool_use",
+                        id: part.id,
+                        name: part.name,
+                        input: JSON.parse(part.input)
+                    };
+                }
+                else if (part.type === "image_url") {
+                    pp = {
+                        type: "image",
+                        source: {
+                            type: "url",
+                            url: part.image_url.url
+                        }
+                    };
+                }
+            }
             cc.content.push(pp);
+        }
+        // Modify tool calls to fit the API
+        if (api === "anthropic" && c.tool_calls) {
+            for (const tc of c.tool_calls) {
+                cc.content.push({
+                    type: "tool_use",
+                    id: tc.id,
+                    name: tc.function.name,
+                    input: tc.function.arguments
+                });
+            }
+            delete cc.tool_calls;
         }
         // If we just flattened the content down to a single text, replace it
         if (cc.content.length === 1 &&
@@ -246,6 +314,132 @@ function dataFixup(conv, api) {
         ret.push(cc);
     }
     return ret;
+}
+/**
+ * Regularize delta messages from whichever API (OpenAI or Anthropic).
+ * @param delta  The delta message to regularize
+ * @returns The delta to apply, or null if none
+ */
+function deltaRegularize(delta) {
+    // Metadata
+    if (!delta || delta.type === "message_start")
+        return null;
+    const ret = {
+        index: -1,
+        content: null
+    };
+    if (delta.choices) {
+        // OpenAI API
+        if (!delta.choices[0] || !delta.choices[0].delta) {
+            // More metadata
+            return null;
+        }
+        delta = delta.choices[0].delta;
+        if (delta.reasoning_content) {
+            ret.content = {
+                type: "thinking",
+                thinking: delta.reasoning_content
+            };
+        }
+        else if (delta.tool_calls) {
+            if (delta.tool_calls.length !== 1) {
+                throw new Error(`Cannot accept multiple tool calls in one delta: ${JSON.stringify(delta)}`);
+            }
+            const tool_call = delta.tool_calls[0];
+            const tc = {
+                type: "tool_use",
+                id: "",
+                name: "",
+                input: ""
+            };
+            if (tool_call.index)
+                ret.index = tool_call.index;
+            if (tool_call.id)
+                tc.id = tool_call.id;
+            if (tool_call.function) {
+                if (tool_call.function.name)
+                    tc.name = tool_call.function.name;
+                if (tool_call.function.arguments)
+                    tc.input = tool_call.function.arguments;
+            }
+            ret.content = tc;
+        }
+        else if (typeof delta.content === "string") {
+            ret.content = {
+                type: "text",
+                text: delta.content
+            };
+        }
+        else {
+            if (delta.content === null || Object.keys(delta).length === 0) {
+                // Just a keepalive
+                return null;
+            }
+            throw new Error(`Unrecognized OpenAI delta: ${JSON.stringify(delta)}`);
+        }
+        return ret;
+    }
+    else if (delta.type) {
+        // Anthropic API
+        if (delta.type === "content_block_start") {
+            ret.index = delta.index;
+            delta = delta.content_block;
+        }
+        else if (delta.type === "content_block_delta") {
+            ret.index = delta.index;
+            delta = delta.delta;
+        }
+        switch (delta.type) {
+            case "thinking":
+            case "thinking_delta":
+                ret.content = {
+                    type: "thinking",
+                    thinking: delta.thinking
+                };
+                break;
+            case "tool_use":
+            case "input_json":
+            case "input_json_delta":
+                {
+                    let recognized = false;
+                    const tc = {
+                        type: "tool_use"
+                    };
+                    if (delta.id)
+                        tc.id = delta.id;
+                    if (delta.name) {
+                        recognized = true;
+                        tc.name = delta.name;
+                    }
+                    if (delta.partial_json) {
+                        recognized = true;
+                        tc.input = delta.partial_json;
+                    }
+                    if (!recognized) {
+                        throw new Error(`Unrecognized Anthropic tool call: ${JSON.stringify(delta)}`);
+                    }
+                    ret.content = tc;
+                    break;
+                }
+            case "text":
+            case "text_delta":
+                ret.content = {
+                    type: "text",
+                    text: delta.text
+                };
+                break;
+            case "signature":
+            case "signature_delta":
+            case "content_block_stop":
+            case "message_delta":
+            case "message_stop":
+                return null;
+            default:
+                throw new Error(`Unrecognized Anthropic delta: ${JSON.stringify(delta)}`);
+        }
+        return ret;
+    }
+    throw new Error(`Unrecognized delta: ${JSON.stringify(delta)}`);
 }
 
 /**
@@ -447,6 +641,9 @@ argument.
 `);
     process.exit(1);
 }
+const api = config.api || "anthropic";
+const apiTarget = (api === "openai") ? "chat/completions" : "messages";
+const bili = !!config.bili ? "/bili" : "";
 KAIL.cliConfig = config;
 KAIL.host = config.host || "http://localhost:8189";
 KAIL.model = config.model;
@@ -487,6 +684,17 @@ KAIL.model = config.model;
 async function complete(conv) {
     while (true) {
         const lastMessage = conv.messages[conv.messages.length - 1];
+        // Collect tool calls
+        let toolCalls = null;
+        if (lastMessage.role === "assistant") {
+            toolCalls = [];
+            if (typeof lastMessage.content !== "string") {
+                toolCalls.push.apply(toolCalls, lastMessage.content.filter(x => x.type === "tool_use"));
+            }
+            if (lastMessage.tool_calls) {
+                toolCalls.push.apply(toolCalls, lastMessage.tool_calls);
+            }
+        }
         if (!lastMessage ||
             lastMessage.role === "user" ||
             lastMessage.role === "tool") {
@@ -494,20 +702,37 @@ async function complete(conv) {
             if (!await completeAssistant(conv))
                 break;
         }
-        else if (lastMessage.role === "assistant" &&
-            lastMessage.tool_calls) {
+        else if (toolCalls && toolCalls.length) {
             // Assistant message, but with function calls
-            for (const tc of lastMessage.tool_calls) {
-                const tool = KAIL.tools[tc.function.name];
+            for (const tca of toolCalls) {
+                // Regularize
+                let id;
+                let name;
+                let args;
+                if (tca.function) {
+                    const tc = tca;
+                    id = tc.id;
+                    name = tc.function.name;
+                    args = tc.function.arguments;
+                }
+                else {
+                    const tc = tca;
+                    id = tc.id;
+                    name = tc.name;
+                    args = tc.input;
+                }
+                const tool = KAIL.tools[name];
                 const msg = {
                     role: "tool",
-                    tool_call_id: tc.id,
+                    tool_call_id: id,
                     content: ""
                 };
+                if (lastMessage.kail_hidden)
+                    msg.kail_hidden = true;
                 const toolRes = await (async () => {
                     if (tool) {
                         try {
-                            return await tool.function(conv, tc.function.arguments);
+                            return await tool.function(conv, args);
                         }
                         catch (ex) {
                             return `ERROR: ${ex}`;
@@ -526,11 +751,11 @@ async function complete(conv) {
                 else {
                     msg.content = toolRes;
                 }
-                /* MCP is allowed to send images in an alt format that we
-                 * don't/can't support. */
+                /* MCP is allowed to send some alt formats that we don't/can't
+                 * support. */
                 if (msg.content instanceof Array) {
-                    for (const partT of msg.content) {
-                        const part = partT;
+                    for (let pi = 0; pi < msg.content.length; pi++) {
+                        const part = msg.content[pi];
                         if (part.type === "image") {
                             part.type = "image_url";
                             part.image_url = {
@@ -538,6 +763,18 @@ async function complete(conv) {
                             };
                             delete part.mimeType;
                             delete part.data;
+                        }
+                        else if (part.type === "audio") {
+                            part.type = "input_audio";
+                            part.input_audio = {
+                                url: `data:${part.mimeType};base64,${part.data}`
+                            };
+                            delete part.mimeType;
+                            delete part.data;
+                        }
+                        else if (part.type === "resource_link") {
+                            msg.content.splice(pi, 1);
+                            pi--;
                         }
                     }
                 }
@@ -564,19 +801,33 @@ async function completeAssistant(conv) {
     var _a, e_1, _b, _c;
     const msg = conv.inProgress = {
         role: "assistant",
-        content: ""
+        content: []
     };
-    let inThought = false;
-    let currentFunctionIdx = -1;
+    const toolCalls = [];
     try {
-        const inputMessages = await dataFixup(conv.messages, "openai");
+        const inputMessages = dataFixup(conv.messages, api);
         // Set up our query with the settings
         const req = {
             model: config.model,
             stream: true,
-            messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.function && x.enabled).map(x => x.schema)
+            messages: inputMessages
         };
+        if (api === "anthropic") {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.function && x.enabled)
+                .map(x => ({
+                name: x.name,
+                description: x.schema.function.description,
+                input_schema: x.schema.function.parameters
+            }));
+        }
+        else if (api === "openai") {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.function && x.enabled)
+                .map(x => x.schema);
+        }
+        else
+            throw Error("unreachable");
         // Other request parameters
         if (config.reqParams)
             Object.assign(req, config.reqParams);
@@ -588,12 +839,12 @@ async function completeAssistant(conv) {
             },
             body: JSON.stringify(req)
         };
-        let f = await fetch(`${KAIL.host}/v1/chat/completions`, reqInit);
+        let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         if (f.status === 413 /* content too large */) {
             // Try lossy
             req.messages = await lossyConversation(inputMessages);
             reqInit.body = JSON.stringify(req);
-            f = await fetch(`${KAIL.host}/v1/chat/completions`, reqInit);
+            f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         }
         if (f.status < 200 || f.status >= 300) {
             let detail = null;
@@ -618,80 +869,178 @@ async function completeAssistant(conv) {
                 for (const line of lines) {
                     if (!line || line === ":")
                         continue;
-                    const parts = /^data: *(.*)/.exec(line);
+                    const parts = /^([^:]*): *(.*)/.exec(line);
                     if (!parts) {
                         throw Error(`Invalid data from completion server: ${JSON.stringify(line)}`);
                     }
-                    if (parts[1][0] === "[")
+                    if (parts[1] !== "data")
                         continue;
-                    const res = JSON.parse(parts[1]);
-                    const delta = res.choices[0].delta;
-                    // Possibly end things
-                    if (inThought && !delta.reasoning_content) {
-                        process.stdout.write("\n</think>\n");
-                        inThought = false;
-                    }
-                    if (currentFunctionIdx >= 0 && !delta.tool_calls) {
-                        process.stdout.write(")\n</tool>\n");
-                        currentFunctionIdx = -1;
-                    }
-                    // Append this delta, whatever it may be
-                    if (delta.reasoning_content) {
-                        if (!msg.reasoning_content) {
-                            msg.reasoning_content = "";
-                            process.stdout.write("<think>\n");
-                            inThought = true;
+                    if (parts[2][0] === "[")
+                        continue;
+                    const delta = deltaRegularize(JSON.parse(parts[2]));
+                    if (!delta)
+                        continue;
+                    // Get out the current content part
+                    let contentPartIdx = -1;
+                    let contentPart = null;
+                    let contentPartNew = false;
+                    if (delta.content.type !== "none" &&
+                        (api !== "openai" || delta.content.type !== "tool_use")) {
+                        const content = msg.content;
+                        let idx = delta.index;
+                        if (idx < 0) {
+                            /* Check if we should be using the last one or making a
+                             * new one. */
+                            if (msg.content.length > 0 &&
+                                (delta.content.type === "thinking" ||
+                                    delta.content.type === "text" ||
+                                    delta.content.type === "tool_use")) {
+                                idx = msg.content.length - 1;
+                                contentPart = content[idx];
+                                if (contentPart.type !== delta.content.type)
+                                    idx++;
+                            }
+                            else {
+                                idx = msg.content.length;
+                            }
                         }
-                        process.stdout.write(delta.reasoning_content);
-                        msg.reasoning_content += delta.reasoning_content;
-                    }
-                    else if (delta.tool_calls) {
-                        for (const tool_call of delta.tool_calls) {
-                            const idx = tool_call.index || ((currentFunctionIdx < 0)
-                                ? 0 : currentFunctionIdx);
-                            msg.tool_calls = msg.tool_calls || [];
-                            while (msg.tool_calls.length <= idx) {
-                                msg.tool_calls.push({
-                                    id: "",
-                                    type: "function",
-                                    function: {
-                                        name: "",
-                                        arguments: ""
-                                    }
+                        // Get up to this part
+                        while (idx > msg.content.length) {
+                            msg.content.push({
+                                type: "thinking",
+                                thinking: ""
+                            });
+                        }
+                        // And possibly append it
+                        if (idx >= msg.content.length) {
+                            if (delta.content.type === "thinking") {
+                                content.push({
+                                    type: "thinking",
+                                    thinking: ""
                                 });
                             }
-                            const tc = msg.tool_calls[idx];
-                            if (idx !== currentFunctionIdx) {
-                                if (currentFunctionIdx >= 0)
-                                    process.stdout.write("\n</tool>\n");
-                                currentFunctionIdx = idx;
-                                process.stdout.write("<tool>\n");
+                            else if (delta.content.type === "text") {
+                                content.push({
+                                    type: "text",
+                                    text: ""
+                                });
                             }
-                            if (typeof tool_call.id === "string")
-                                tc.id += tool_call.id;
-                            if (typeof tool_call.call_id === "string")
-                                tc.call_id += tool_call.call_id;
-                            if (typeof tool_call.function === "object") {
-                                if (typeof tool_call.function.name === "string") {
-                                    tc.function.name += tool_call.function.name;
-                                    process.stdout.write(tool_call.function.name);
-                                }
-                                if (typeof tool_call.function.arguments === "string") {
-                                    tc.function.arguments += tool_call.function.arguments;
-                                    process.stdout.write(tool_call.function.arguments);
-                                }
+                            else if (delta.content.type === "tool_use") {
+                                content.push({
+                                    type: "tool_use",
+                                    id: "",
+                                    name: "",
+                                    input: ""
+                                });
                             }
+                            else {
+                                content.push(delta.content);
+                                /* We've already consumed this content, so don't try to
+                                 * re-append it. */
+                                delta.content = {
+                                    type: "none"
+                                };
+                            }
+                            contentPartNew = true;
                         }
+                        contentPartIdx = idx;
+                        contentPart = content[idx];
                     }
-                    else if (delta.content) {
-                        msg.content += delta.content;
-                        process.stdout.write(delta.content);
+                    // Print metadata
+                    if (contentPartNew && contentPartIdx > 0) {
+                        const lastPart = msg.content[contentPartIdx - 1];
+                        if (lastPart.type === "thinking")
+                            process.stdout.write("\n</think>\n");
+                        else if (lastPart.type === "tool_use")
+                            process.stdout.write(")\n</tool>\n");
                     }
-                    else if (delta.content === null || Object.keys(delta).length === 0) {
-                        // Just a keepalive
-                    }
-                    else {
-                        throw Error(JSON.stringify(delta));
+                    if (contentPartNew && contentPart && contentPart.type === "thinking")
+                        process.stdout.write("<think>\n");
+                    // Append this delta, whatever it may be
+                    switch (delta.content.type) {
+                        case "thinking":
+                            process.stdout.write(delta.content.thinking);
+                            contentPart.thinking +=
+                                delta.content.thinking;
+                            break;
+                        case "tool_use":
+                            {
+                                // For tool use we need to do our own selection
+                                let tc = contentPart;
+                                if (api === "openai") {
+                                    if (delta.index < 0 && delta.content.id) {
+                                        // Try to find it by ID
+                                        for (let tcidx = 0; tcidx < toolCalls.length; tcidx++) {
+                                            if (toolCalls[tcidx].id === delta.content.id) {
+                                                delta.index = tcidx;
+                                                break;
+                                            }
+                                        }
+                                        if (delta.index < 0) {
+                                            // Didn't find it, make a new one
+                                            delta.index = toolCalls.length;
+                                        }
+                                    }
+                                    if (delta.index < 0) {
+                                        // Use the most recent one or start fresh
+                                        if (toolCalls.length)
+                                            delta.index = toolCalls.length - 1;
+                                        else
+                                            delta.index = 0;
+                                    }
+                                    while (delta.index >= toolCalls.length) {
+                                        tc = {
+                                            type: "tool_use",
+                                            id: "",
+                                            name: "",
+                                            input: ""
+                                        };
+                                        toolCalls.push(tc);
+                                        msg.content.push(tc);
+                                    }
+                                    tc = toolCalls[delta.index];
+                                }
+                                // We need to detect when we've changed tools by ID
+                                if (delta.content.id && tc.id &&
+                                    delta.content.id !== tc.id) {
+                                    tc = {
+                                        type: "tool_use",
+                                        id: "",
+                                        name: "",
+                                        input: ""
+                                    };
+                                    msg.content.push(tc);
+                                }
+                                if (!tc.id)
+                                    process.stdout.write("<tool>\n");
+                                if (delta.content.id)
+                                    tc.id += delta.content.id;
+                                if (delta.content.call_id) {
+                                    tc.call_id = tc.call_id || "";
+                                    tc.call_id += delta.content.call_id;
+                                }
+                                if (delta.content.name) {
+                                    process.stdout.write(delta.content.name);
+                                    tc.name += delta.content.name;
+                                }
+                                if (delta.content.input) {
+                                    if (!tc.input)
+                                        process.stdout.write("(");
+                                    process.stdout.write(delta.content.input);
+                                    tc.input += delta.content.input;
+                                }
+                                break;
+                            }
+                        case "text":
+                            process.stdout.write(delta.content.text);
+                            contentPart.text +=
+                                delta.content.text;
+                            break;
+                        case "none":
+                            // Introduced by our own system
+                            break;
+                        default:
+                            throw new Error(`Unexpected delta type ${delta.content.type}`);
                     }
                 }
             }
@@ -706,13 +1055,29 @@ async function completeAssistant(conv) {
     }
     catch (ex) {
         msg.role = "system";
-        msg.content += `\n\nERROR: ${ex}`;
         process.stdout.write(`\n\nERROR: ${ex}`);
+        msg.content.push({
+            type: "text",
+            text: `\n\nERROR: ${ex}`
+        });
+    }
+    // End whatever we were in
+    {
+        const content = msg.content;
+        if (content.length) {
+            const lastPart = content[content.length - 1];
+            if (lastPart.type === "thinking")
+                process.stdout.write("\n</think>\n");
+            else if (lastPart.type === "tool_use")
+                process.stdout.write("\n</tool>\n");
+        }
     }
     process.stdout.write("\n\n");
     if (conv.inProgress) {
-        const msg = conv.inProgress;
+        let msg = conv.inProgress;
         delete conv.inProgress;
+        if (api === "openai")
+            msg = dataFixup([msg], "openai")[0];
         conv.messages.push(msg);
         return true;
     }

@@ -15,9 +15,15 @@
  */
 
 import nodeResolve from "@rollup/plugin-node-resolve";
+import shebang from "rollup-plugin-shebang-bin";
 import typescript from "@rollup/plugin-typescript";
 
 const plugins = [nodeResolve(), typescript()];
+const pluginsExe = plugins.concat([
+    shebang({
+        include: ["**"]
+    })
+]);
 
 function plugin(name) {
     return {
@@ -60,7 +66,7 @@ export default [{
         file: "kail-cli.mjs",
         format: "es"
     },
-    plugins
+    plugins: pluginsExe
 }, {
     input: "src/server/server.ts",
     external: ["serve-static", "finalhandler"],
@@ -68,7 +74,7 @@ export default [{
         file: "server.mjs",
         format: "es"
     },
-    plugins
+    plugins: pluginsExe
 }, {
     input: "src/lib/fs-helper.ts",
     output: {
