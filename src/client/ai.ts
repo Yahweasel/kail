@@ -39,6 +39,13 @@ KAIL.host = "";
 export async function complete(conv: iface.Conversation) {
     chats.openConversation(conv);
 
+    const turns: iface.ToolTurnFunction[] = [];
+    for (const nm in KAIL.tools) {
+        const tool = KAIL.tools[nm];
+        if (tool.turn)
+            turns.push(tool.turn);
+    }
+
     while (true) {
         if (ui.manualMode)
             break;
@@ -46,6 +53,30 @@ export async function complete(conv: iface.Conversation) {
         const lastMessage = conv.messages[conv.messages.length-1];
         if (!lastMessage)
             break;
+
+        // Check any turn tools
+        {
+            let changedHistory = false;
+            let redo = false;
+            for (const turn of turns) {
+                const res = await turn(conv);
+                if (res) {
+                    if (res.changedHistory)
+                        changedHistory = true;
+                    if (res.redoTurn) {
+                        redo = true;
+                        break;
+                    }
+                }
+            }
+            if (changedHistory) {
+                await chats.convPush(conv, null);
+                if (ui.currentConversation === conv)
+                    ui.setCurrentConversation(conv);
+            }
+            if (redo)
+                continue;
+        }
 
         // Collect tool calls
         let toolCalls: (iface.FunctionCall | iface.MessageContentTool)[] | null = null;
@@ -116,7 +147,7 @@ export async function complete(conv: iface.Conversation) {
                 const p = (async () => {
                     if (tool) {
                         try {
-                            return await tool.function(conv, args);
+                            return await tool.function!(conv, args);
                         } catch (ex) {
                             return `ERROR: ${ex}`;
                         }
@@ -296,7 +327,7 @@ async function completeAssistant(conv: iface.Conversation) {
 
         if (api === "anthropic") {
             req.tools = Object.values(KAIL.tools)
-                .filter(x => x.enabled)
+                .filter(x => x.function && x.enabled)
                 .map(x => ({
                     name: x.name,
                     description: x.schema.function.description,
@@ -306,7 +337,7 @@ async function completeAssistant(conv: iface.Conversation) {
             req.max_tokens = 1024*1024*1024;
         } else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
-                .filter(x => x.enabled)
+                .filter(x => x.function && x.enabled)
                 .map(x => x.schema);
         } else throw Error("unreachable");
 

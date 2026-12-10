@@ -181,7 +181,7 @@ export async function complete(conv: iface.Conversation) {
                 const toolRes = await (async () => {
                     if (tool) {
                         try {
-                            return await tool.function(conv, tc.function.arguments);
+                            return await tool.function!(conv, tc.function.arguments);
                         } catch (ex) {
                             return `ERROR: ${ex}`;
                         }
@@ -254,7 +254,7 @@ async function completeAssistant(conv: iface.Conversation) {
             model: config.model,
             stream: true,
             messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.enabled).map(x => x.schema)
+            tools: Object.values(KAIL.tools).filter(x => x.function && x.enabled).map(x => x.schema)
         };
 
         // Other request parameters

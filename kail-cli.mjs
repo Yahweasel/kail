@@ -320,7 +320,10 @@ function registerTool(group, tool) {
     // And register it with the chosen name
     tools[tryName] = tool;
     tool.name = tryName;
-    tool.schema.function.name = tryName;
+    try {
+        tool.schema.function.name = tryName;
+    }
+    catch (_) { }
     dispatch("register-tool", {
         groupId: group, group: toolGroups[group], tool
     });
@@ -572,7 +575,7 @@ async function completeAssistant(conv) {
             model: config.model,
             stream: true,
             messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.enabled).map(x => x.schema)
+            tools: Object.values(KAIL.tools).filter(x => x.function && x.enabled).map(x => x.schema)
         };
         // Other request parameters
         if (config.reqParams)

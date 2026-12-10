@@ -59,7 +59,9 @@ export function registerTool(group: string, tool: iface.Tool) {
     // And register it with the chosen name
     tools[tryName] = tool;
     tool.name = tryName;
-    tool.schema.function.name = tryName;
+    try {
+        tool.schema.function.name = tryName;
+    } catch (_) {}
 
     events.dispatch("register-tool", {
         groupId: group, group: toolGroups[group], tool

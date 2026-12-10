@@ -366,7 +366,10 @@ function registerTool(group, tool) {
     // And register it with the chosen name
     tools[tryName] = tool;
     tool.name = tryName;
-    tool.schema.function.name = tryName;
+    try {
+        tool.schema.function.name = tryName;
+    }
+    catch (_) { }
     dispatch("register-tool", {
         groupId: group, group: toolGroups[group], tool
     });
@@ -3266,12 +3269,41 @@ KAIL.host = "";
  */
 async function complete(conv) {
     openConversation(conv);
+    const turns = [];
+    for (const nm in KAIL.tools) {
+        const tool = KAIL.tools[nm];
+        if (tool.turn)
+            turns.push(tool.turn);
+    }
     while (true) {
         if (manualMode)
             break;
         const lastMessage = conv.messages[conv.messages.length - 1];
         if (!lastMessage)
             break;
+        // Check any turn tools
+        {
+            let changedHistory = false;
+            let redo = false;
+            for (const turn of turns) {
+                const res = await turn(conv);
+                if (res) {
+                    if (res.changedHistory)
+                        changedHistory = true;
+                    if (res.redoTurn) {
+                        redo = true;
+                        break;
+                    }
+                }
+            }
+            if (changedHistory) {
+                await convPush(conv, null);
+                if (currentConversation === conv)
+                    setCurrentConversation(conv);
+            }
+            if (redo)
+                continue;
+        }
         // Collect tool calls
         let toolCalls = null;
         if (lastMessage.role === "assistant") {
@@ -3491,7 +3523,7 @@ async function completeAssistant(conv) {
         };
         if (api === "anthropic") {
             req.tools = Object.values(KAIL.tools)
-                .filter(x => x.enabled)
+                .filter(x => x.function && x.enabled)
                 .map(x => ({
                 name: x.name,
                 description: x.schema.function.description,
@@ -3501,7 +3533,7 @@ async function completeAssistant(conv) {
         }
         else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
-                .filter(x => x.enabled)
+                .filter(x => x.function && x.enabled)
                 .map(x => x.schema);
         }
         else

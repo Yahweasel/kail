@@ -161,6 +161,7 @@ export interface Conversation {
     id: number;
     name?: string;
     messages: Message[];
+    _meta?: any;
     inProgress?: Message;
 }
 
@@ -189,7 +190,6 @@ export interface ToolAction {
  */
 export type ToolResponse = string | MessageContent[] | ToolAction;
 
-
 /**
  * Function type for client-side tools.
  */
@@ -197,12 +197,43 @@ export type ToolFunction =
     (conv: Conversation, arg: string) => Promise<ToolResponse>;
 
 /**
+ * Tool action for turn tools.
+ */
+export interface ToolTurnAction {
+    /**
+     * Set if this tool changed history.
+     */
+    changedHistory?: boolean;
+
+    /**
+     * Redo the turn.
+     */
+    redoTurn?: boolean;
+}
+
+/**
+ * Function type for turn tools.
+ */
+export type ToolTurnFunction =
+    (conv: Conversation) => Promise<ToolTurnAction | null>;
+
+/**
  * Our side of tools: the actual function and its schema.
  */
 export interface Tool {
     name: string;
     enabled: boolean;
-    function: ToolFunction;
+
+    /**
+     * Function used when an actual tool call invokes this tool.
+     */
+    function?: ToolFunction;
+
+    /**
+     * Function to call once per turn.
+     */
+    turn?: ToolTurnFunction;
+
     schema: any;
 }
 
