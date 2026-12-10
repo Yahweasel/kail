@@ -110,6 +110,9 @@ argument.
     process.exit(1);
 }
 
+const api: iface.AIAPI = config.api || "anthropic";
+const apiTarget = (api === "openai") ? "chat/completions" : "messages";
+const bili = !!config.bili ? "/bili" : "";
 KAIL.cliConfig = config;
 KAIL.host = config.host || "http://localhost:8189";
 KAIL.model = config.model;
@@ -155,6 +158,24 @@ export async function complete(conv: iface.Conversation) {
     while (true) {
         const lastMessage = conv.messages[conv.messages.length-1];
 
+        // Collect tool calls
+        let toolCalls: (iface.FunctionCall | iface.MessageContentTool)[] | null = null;
+        if (lastMessage.role === "assistant") {
+            toolCalls = [];
+            if (typeof lastMessage.content !== "string") {
+                toolCalls.push.apply(
+                    toolCalls,
+                    lastMessage.content.filter(x => x.type === "tool_use")
+                );
+            }
+            if (lastMessage.tool_calls) {
+                toolCalls.push.apply(
+                    toolCalls,
+                    lastMessage.tool_calls
+                );
+            }
+        }
+
         if (
             !lastMessage ||
             lastMessage.role === "user" ||
@@ -164,24 +185,41 @@ export async function complete(conv: iface.Conversation) {
             if (!await completeAssistant(conv))
                 break;
 
-        } else if (
-            lastMessage.role === "assistant" &&
-            lastMessage.tool_calls
-        ) {
+        } else if (toolCalls && toolCalls.length) {
             // Assistant message, but with function calls
-            for (const tc of lastMessage.tool_calls) {
-                const tool = KAIL.tools[tc.function.name];
+            for (const tca of toolCalls) {
+                // Regularize
+                let id: string;
+                let name: string;
+                let args: string;
+
+                if ((<iface.FunctionCall> tca).function) {
+                    const tc = <iface.FunctionCall> tca;
+                    id = tc.id;
+                    name = tc.function.name;
+                    args = tc.function.arguments;
+                } else {
+                    const tc = <iface.MessageContentTool> tca;
+                    id = tc.id;
+                    name = tc.name;
+                    args = tc.input;
+                }
+
+                const tool = KAIL.tools[name];
 
                 const msg: iface.Message = {
                     role: "tool",
-                    tool_call_id: tc.id,
+                    tool_call_id: id,
                     content: ""
                 };
+
+                if (lastMessage.kail_hidden)
+                    msg.kail_hidden = true;
 
                 const toolRes = await (async () => {
                     if (tool) {
                         try {
-                            return await tool.function!(conv, tc.function.arguments);
+                            return await tool.function!(conv, args);
                         } catch (ex) {
                             return `ERROR: ${ex}`;
                         }
@@ -199,11 +237,11 @@ export async function complete(conv: iface.Conversation) {
                     msg.content = <any> toolRes;
                 }
 
-                /* MCP is allowed to send images in an alt format that we
-                 * don't/can't support. */
+                /* MCP is allowed to send some alt formats that we don't/can't
+                 * support. */
                 if (msg.content instanceof Array) {
-                    for (const partT of msg.content) {
-                        const part = <any> partT;
+                    for (let pi = 0; pi < msg.content.length; pi++) {
+                        const part = <any> msg.content[pi];
                         if (part.type === "image") {
                             part.type = "image_url";
                             part.image_url = {
@@ -211,6 +249,19 @@ export async function complete(conv: iface.Conversation) {
                             };
                             delete part.mimeType;
                             delete part.data;
+
+                        } else if (part.type === "audio") {
+                            part.type = "input_audio";
+                            part.input_audio = {
+                                url: `data:${part.mimeType};base64,${part.data}`
+                            };
+                            delete part.mimeType;
+                            delete part.data;
+
+                        } else if (part.type === "resource_link") {
+                            msg.content.splice(pi, 1);
+                            pi--;
+
                         }
                     }
                 }
@@ -240,22 +291,34 @@ export async function complete(conv: iface.Conversation) {
 async function completeAssistant(conv: iface.Conversation) {
     const msg = conv.inProgress = <iface.Message> {
         role: "assistant",
-        content: ""
+        content: []
     };
 
-    let inThought = false;
-    let currentFunctionIdx = -1;
+    const toolCalls: iface.MessageContentTool[] = [];
 
     try {
-        const inputMessages = await proc.dataFixup(conv.messages, "openai");
+        const inputMessages = proc.dataFixup(conv.messages, api);
 
         // Set up our query with the settings
         const req: any = {
             model: config.model,
             stream: true,
-            messages: inputMessages,
-            tools: Object.values(KAIL.tools).filter(x => x.function && x.enabled).map(x => x.schema)
+            messages: inputMessages
         };
+
+        if (api === "anthropic") {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.function && x.enabled)
+                .map(x => ({
+                    name: x.name,
+                    description: x.schema.function.description,
+                    input_schema: x.schema.function.parameters
+                }));
+        } else if (api === "openai") {
+            req.tools = Object.values(KAIL.tools)
+                .filter(x => x.function && x.enabled)
+                .map(x => x.schema);
+        } else throw Error("unreachable");
 
         // Other request parameters
         if (config.reqParams)
@@ -270,13 +333,13 @@ async function completeAssistant(conv: iface.Conversation) {
             },
             body: JSON.stringify(req)
         };
-        let f = await fetch(`${KAIL.host}/v1/chat/completions`, reqInit);
+        let f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
 
         if (f.status === 413 /* content too large */) {
             // Try lossy
             req.messages = await proc.lossyConversation(inputMessages);
             reqInit.body = JSON.stringify(req);
-            f = await fetch(`${KAIL.host}/v1/chat/completions`, reqInit);
+            f = await fetch(`${KAIL.host}${bili}/v1/${apiTarget}`, reqInit);
         }
 
         if (f.status < 200 || f.status >= 300) {
@@ -297,105 +360,241 @@ async function completeAssistant(conv: iface.Conversation) {
             input = lines.pop()!;
             for (const line of lines) {
                 if (!line || line === ":") continue;
-                const parts = /^data: *(.*)/.exec(line);
+                const parts = /^([^:]*): *(.*)/.exec(line);
                 if (!parts) {
                     throw Error(
                         `Invalid data from completion server: ${JSON.stringify(line)}`
                     );
                 }
-                if (parts[1][0] === "[") continue;
-                const res = JSON.parse(parts[1]);
-                const delta = res.choices[0].delta;
+                if (parts[1] !== "data") continue;
+                if (parts[2][0] === "[") continue;
+                const delta = proc.deltaRegularize(JSON.parse(parts[2]));
+                if (!delta) continue;
 
-                // Possibly end things
-                if (inThought && !delta.reasoning_content) {
-                    process.stdout.write("\n</think>\n");
-                    inThought = false;
+                // Get out the current content part
+                let contentPartIdx = -1;
+                let contentPart: iface.MessageContent | null = null;
+                let contentPartNew = false;
+                if (
+                    delta.content.type !== "none" &&
+                    (api !== "openai" || delta.content.type !== "tool_use")
+                ) {
+                    const content = <iface.MessageContent[]> msg.content;
+
+                    let idx = delta.index;
+                    if (idx < 0) {
+                        /* Check if we should be using the last one or making a
+                         * new one. */
+                        if (
+                            msg.content.length > 0 &&
+                            (
+                                delta.content.type === "thinking" ||
+                                delta.content.type === "text" ||
+                                delta.content.type === "tool_use"
+                            )
+                        ) {
+                            idx = msg.content.length - 1;
+                            contentPart = content[idx];
+                            if (contentPart.type !== delta.content.type)
+                                idx++;
+                        } else {
+                            idx = msg.content.length;
+                        }
+                    }
+
+                    // Get up to this part
+                    while (idx > msg.content.length) {
+                        (<iface.MessageContent[]> msg.content).push({
+                            type: "thinking",
+                            thinking: ""
+                        });
+                    }
+
+                    // And possibly append it
+                    if (idx >= msg.content.length) {
+                        if (delta.content.type === "thinking") {
+                            content.push({
+                                type: "thinking",
+                                thinking: ""
+                            });
+
+                        } else if (delta.content.type === "text") {
+                            content.push({
+                                type: "text",
+                                text: ""
+                            });
+
+                        } else if (delta.content.type === "tool_use") {
+                            content.push({
+                                type: "tool_use",
+                                id: "",
+                                name: "",
+                                input: ""
+                            });
+
+                        } else {
+                            content.push(delta.content);
+
+                            /* We've already consumed this content, so don't try to
+                             * re-append it. */
+                            delta.content = {
+                                type: "none"
+                            };
+
+                        }
+
+                        contentPartNew = true;
+                    }
+
+                    contentPartIdx = idx;
+                    contentPart = content[idx];
                 }
-                if (currentFunctionIdx >= 0 && !delta.tool_calls) {
-                    process.stdout.write(")\n</tool>\n");
-                    currentFunctionIdx = -1;
+
+                // Print metadata
+                if (contentPartNew && contentPartIdx > 0) {
+                    const lastPart =
+                        (<iface.MessageContent[]> msg.content)[contentPartIdx-1];
+                    if (lastPart.type === "thinking")
+                        process.stdout.write("\n</think>\n");
+                    else if (lastPart.type === "tool_use")
+                        process.stdout.write(")\n</tool>\n");
                 }
+                if (contentPartNew && contentPart && contentPart.type === "thinking")
+                    process.stdout.write("<think>\n");
 
                 // Append this delta, whatever it may be
-                if (delta.reasoning_content) {
-                    if (!msg.reasoning_content) {
-                        msg.reasoning_content = "";
-                        process.stdout.write("<think>\n");
-                        inThought = true;
-                    }
-                    process.stdout.write(delta.reasoning_content);
-                    msg.reasoning_content += delta.reasoning_content;
+                switch (delta.content.type) {
+                    case "thinking":
+                        process.stdout.write(delta.content.thinking);
+                        (<iface.MessageContentThinking> contentPart!).thinking +=
+                            delta.content.thinking;
+                        break;
 
-                } else if (delta.tool_calls) {
-                    for (const tool_call of delta.tool_calls) {
-                        const idx = tool_call.index || ((currentFunctionIdx < 0)
-                            ? 0 : currentFunctionIdx);
-
-                        msg.tool_calls = msg.tool_calls || [];
-                        while (msg.tool_calls.length <= idx) {
-                            msg.tool_calls.push({
-                                id: "",
-                                type: "function",
-                                function: {
-                                    name: "",
-                                    arguments: ""
+                    case "tool_use":
+                    {
+                        // For tool use we need to do our own selection
+                        let tc = <iface.MessageContentTool> contentPart!;
+                        if (api === "openai") {
+                            if (delta.index < 0 && delta.content.id) {
+                                // Try to find it by ID
+                                for (let tcidx = 0; tcidx < toolCalls.length; tcidx++) {
+                                    if (toolCalls[tcidx].id === delta.content.id) {
+                                        delta.index = tcidx;
+                                        break;
+                                    }
                                 }
-                            });
-                        }
-                        const tc = msg.tool_calls[idx];
 
-                        if (idx !== currentFunctionIdx) {
-                            if (currentFunctionIdx >= 0)
-                                process.stdout.write("\n</tool>\n");
-                            currentFunctionIdx = idx;
+                                if (delta.index < 0) {
+                                    // Didn't find it, make a new one
+                                    delta.index = toolCalls.length;
+                                }
+                            }
+
+                            if (delta.index < 0) {
+                                // Use the most recent one or start fresh
+                                if (toolCalls.length)
+                                    delta.index = toolCalls.length - 1;
+                                else
+                                    delta.index = 0;
+                            }
+
+                            while (delta.index >= toolCalls.length) {
+                                tc = {
+                                    type: "tool_use",
+                                    id: "",
+                                    name: "",
+                                    input: ""
+                                };
+                                toolCalls.push(tc);
+                                (<iface.MessageContent[]> msg.content).push(tc);
+                            }
+                            tc = toolCalls[delta.index];
+                        }
+
+                        // We need to detect when we've changed tools by ID
+                        if (
+                            delta.content.id && tc.id &&
+                            delta.content.id !== tc.id
+                        ) {
+                            tc = {
+                                type: "tool_use",
+                                id: "",
+                                name: "",
+                                input: ""
+                            };
+                            (<iface.MessageContent[]> msg.content).push(tc);
+                        }
+
+                        if (!tc.id)
                             process.stdout.write("<tool>\n");
+
+                        if (delta.content.id)
+                            tc.id += delta.content.id;
+                        if (delta.content.call_id) {
+                            tc.call_id = tc.call_id || "";
+                            tc.call_id += delta.content.call_id;
+                        }
+                        if (delta.content.name) {
+                            process.stdout.write(delta.content.name);
+                            tc.name += delta.content.name;
+                        }
+                        if (delta.content.input) {
+                            if (!tc.input)
+                                process.stdout.write("(");
+                            process.stdout.write(delta.content.input);
+                            tc.input += delta.content.input;
                         }
 
-                        if (typeof tool_call.id === "string")
-                            tc.id += tool_call.id;
-                        if (typeof tool_call.call_id === "string")
-                            tc.call_id += tool_call.call_id;
-                        if (typeof tool_call.function === "object") {
-                            if (typeof tool_call.function.name === "string") {
-                                tc.function.name += tool_call.function.name;
-                                process.stdout.write(tool_call.function.name);
-                            }
-                            if (typeof tool_call.function.arguments === "string") {
-                                tc.function.arguments += tool_call.function.arguments;
-                                process.stdout.write(tool_call.function.arguments);
-                            }
-                        }
+                        break;
                     }
 
-                } else if (delta.content) {
-                    msg.content += delta.content;
-                    process.stdout.write(delta.content);
+                    case "text":
+                        process.stdout.write(delta.content.text);
+                        (<iface.MessageContentText> contentPart!).text +=
+                            delta.content.text;
+                        break;
 
-                } else if (
-                    delta.content === null || Object.keys(delta).length === 0
-                ) {
-                    // Just a keepalive
+                    case "none":
+                        // Introduced by our own system
+                        break;
 
-                } else {
-                    throw Error(JSON.stringify(delta));
-
+                    default:
+                        throw new Error(`Unexpected delta type ${delta.content.type}`);
                 }
             }
         }
 
     } catch (ex) {
         msg.role = "system";
-        msg.content += `\n\nERROR: ${ex}`;
         process.stdout.write(`\n\nERROR: ${ex}`);
+        (<iface.MessageContent[]> msg.content).push({
+            type: "text",
+            text: `\n\nERROR: ${ex}`
+        });
 
+    }
+
+    // End whatever we were in
+    {
+        const content = <iface.MessageContent[]> msg.content;
+        if (content.length) {
+            const lastPart = content[content.length-1];
+            if (lastPart.type === "thinking")
+                process.stdout.write("\n</think>\n");
+            else if (lastPart.type === "tool_use")
+                process.stdout.write("\n</tool>\n");
+        }
     }
 
     process.stdout.write("\n\n");
 
     if (conv.inProgress) {
-        const msg = conv.inProgress;
+        let msg = conv.inProgress;
         delete conv.inProgress;
+
+        if (api === "openai")
+            msg = proc.dataFixup([msg], "openai")[0];
+
         conv.messages.push(msg);
 
         return true;
