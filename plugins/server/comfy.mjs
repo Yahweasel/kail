@@ -15,15 +15,15 @@ import * as fs from 'fs/promises';
  * OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
-const config = JSON.parse(await fs.readFile("config/comfy/config.json", "utf8"));
+const config = JSON.parse(await fs.readFile(`${KAIL.configPath}/comfy/config.json`, "utf8"));
 const models = {
     "image-generation": Object.create(null),
     "image-edit": Object.create(null),
     "image-edit-mask": Object.create(null),
 };
 // Read in all available models
-for (const file of await fs.readdir("config/comfy/workflows")) {
-    const model = JSON.parse(await fs.readFile(`config/comfy/workflows/${file}`, "utf8"));
+for (const file of await fs.readdir(`${KAIL.configPath}/comfy/workflows`)) {
+    const model = JSON.parse(await fs.readFile(`${KAIL.configPath}/comfy/workflows/${file}`, "utf8"));
     switch (model.type) {
         case "image-generation":
             models["image-generation"][model.model.name] = model;

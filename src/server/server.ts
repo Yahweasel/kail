@@ -20,6 +20,7 @@ import * as iface from "./iface";
 
 import * as fs from "fs/promises";
 import * as http from "http";
+import * as path from "path";
 
 // @ts-ignore
 import finalhandler from "finalhandler";
@@ -88,17 +89,21 @@ function toolFunctionProxy(target: string): iface.ToolFunction {
 
 (<any> globalThis).KAIL = (<any> globalThis).KAIL || {};
 declare let KAIL: iface.KAIL;
+KAIL.configPath = config.path;
 KAIL.tools = tools;
 KAIL.registerTool = registerTool;
 (<any> KAIL).toolFunctionProxy = toolFunctionProxy;
 
 
 // Load any plugins
-for (const file of await fs.readdir("plugins/server")) {
+let base = path.dirname(process.argv[1]);
+if (!path.isAbsolute(base) && !base.startsWith("./"))
+    base = `./${base}`;
+for (const file of await fs.readdir(`${base}/plugins/server`)) {
     if (!/\.mjs$/.test(file))
         continue;
     try {
-        await import(`./plugins/server/${file}`);
+        await import(`${base}/plugins/server/${file}`);
     } catch (ex) {
         console.error(`Failed to load plugin ${file}: ${ex}`);
     }
@@ -115,9 +120,9 @@ const biliProxy = toolFunctionProxy(
 
 
 // Set up the web server
-const serve = serveStatic(`${process.cwd()}/static`);
-const pluginsServe = serveStatic(`${process.cwd()}/plugins/client`);
-const pluginLibsServe = serveStatic(`${process.cwd()}/plugins/lib`);
+const serve = serveStatic(`${base}/static`);
+const pluginsServe = serveStatic(`${base}/plugins/client`);
+const pluginLibsServe = serveStatic(`${base}/plugins/lib`);
 
 const server = http.createServer();
 
@@ -142,7 +147,7 @@ server.on("request", async (req, res) => {
     } else if (url === PLUGINS_PATH) {
         // Get the list of plugins
         const list: string[] = [];
-        for (const file of await fs.readdir("plugins/client")) {
+        for (const file of await fs.readdir(`${base}/plugins/client`)) {
             if (!file.endsWith(".mjs"))
                 continue;
             list.push(file.slice(0, file.length - 4));

@@ -3,13 +3,22 @@
 import * as fs from 'fs/promises';
 import * as crypto from 'crypto';
 import * as http from 'http';
+import * as path from 'path';
 import finalhandler from 'finalhandler';
 import serveStatic from 'serve-static';
 
+// Find the config path
+let configPath = "config";
+for (let ai = 2; ai < process.argv.length; ai++) {
+    const arg = process.argv[ai];
+    if (arg === "-c")
+        configPath = "" + process.argv[++ai];
+}
 /**
  * Server configuration loaded from config/config.json.
  */
-const config = JSON.parse(await fs.readFile("config/config.json", "utf8"));
+const config = JSON.parse(await fs.readFile(`${configPath}/config.json`, "utf8"));
+config.path = configPath;
 
 /*
  * Copyright (c) 2026 Yahweasel
@@ -180,15 +189,19 @@ function toolFunctionProxy(target) {
     };
 }
 globalThis.KAIL = globalThis.KAIL || {};
+KAIL.configPath = config.path;
 KAIL.tools = tools;
 KAIL.registerTool = registerTool;
 KAIL.toolFunctionProxy = toolFunctionProxy;
 // Load any plugins
-for (const file of await fs.readdir("plugins/server")) {
+let base = path.dirname(process.argv[1]);
+if (!path.isAbsolute(base) && !base.startsWith("./"))
+    base = `./${base}`;
+for (const file of await fs.readdir(`${base}/plugins/server`)) {
     if (!/\.mjs$/.test(file))
         continue;
     try {
-        await import(`./plugins/server/${file}`);
+        await import(`${base}/plugins/server/${file}`);
     }
     catch (ex) {
         console.error(`Failed to load plugin ${file}: ${ex}`);
@@ -200,9 +213,9 @@ const completionProxy = toolFunctionProxy(config.openai.host);
 const biliProxy = toolFunctionProxy((((_a = config.bili) === null || _a === void 0 ? void 0 : _a.host) || "http://localhost:8787") + "/bili/" +
     config.openai.host);
 // Set up the web server
-const serve = serveStatic(`${process.cwd()}/static`);
-const pluginsServe = serveStatic(`${process.cwd()}/plugins/client`);
-const pluginLibsServe = serveStatic(`${process.cwd()}/plugins/lib`);
+const serve = serveStatic(`${base}/static`);
+const pluginsServe = serveStatic(`${base}/plugins/client`);
+const pluginLibsServe = serveStatic(`${base}/plugins/lib`);
 const server = http.createServer();
 server.on("request", async (req, res) => {
     const url = req.url;
@@ -225,7 +238,7 @@ server.on("request", async (req, res) => {
     else if (url === PLUGINS_PATH) {
         // Get the list of plugins
         const list = [];
-        for (const file of await fs.readdir("plugins/client")) {
+        for (const file of await fs.readdir(`${base}/plugins/client`)) {
             if (!file.endsWith(".mjs"))
                 continue;
             list.push(file.slice(0, file.length - 4));

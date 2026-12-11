@@ -35,6 +35,7 @@ export interface Tool {
  * Global interface for plugins, under the name `KAIL`.
  */
 export interface KAIL {
+    configPath: string;
     tools: Record<string, Tool>;
     registerTool: (tool: Tool) => unknown;
 }

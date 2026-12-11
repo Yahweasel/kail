@@ -21,7 +21,7 @@ import * as http from "http";
 
 declare let KAIL: iface.KAIL;
 
-const config = JSON.parse(await fs.readFile("config/comfy/config.json", "utf8"));
+const config = JSON.parse(await fs.readFile(`${KAIL.configPath}/comfy/config.json`, "utf8"));
 
 // Models as they're supposed to appear in JSON
 interface ModelImageGeneration {
@@ -89,9 +89,9 @@ const models = {
 
 
 // Read in all available models
-for (const file of await fs.readdir("config/comfy/workflows")) {
+for (const file of await fs.readdir(`${KAIL.configPath}/comfy/workflows`)) {
     const model = <Model> JSON.parse(await fs.readFile(
-        `config/comfy/workflows/${file}`, "utf8"
+        `${KAIL.configPath}/comfy/workflows/${file}`, "utf8"
     ));
 
     switch (model.type) {

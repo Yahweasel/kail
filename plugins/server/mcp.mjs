@@ -21,7 +21,7 @@ import * as mcpHTTP from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 // Load in the configuration
 let config = {};
 try {
-    config = JSON.parse(await fs.readFile("config/mcp/config.json", "utf8"));
+    config = JSON.parse(await fs.readFile(`${KAIL.configPath}/mcp/config.json`, "utf8"));
 }
 catch (ex) {
     console.error(ex);
