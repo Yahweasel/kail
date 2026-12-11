@@ -64,7 +64,8 @@ async function lockConversationNames(
     criticalSection: ()=>Promise<unknown>
 ): Promise<void> {
     await lkf.lock("conversationNames", async () => {
-        conversationNames = await lf.getItem("conversationNames");
+        conversationNames =
+            await lf.getItem("conversationNames") || Object.create(null);
         await criticalSection();
         const ids = Object.keys(conversationNames).map(x => +x);
         await lf.setItem("conversations", ids);
