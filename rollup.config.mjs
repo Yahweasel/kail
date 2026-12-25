@@ -83,6 +83,7 @@ export default [{
     },
     plugins
 },
+    plugin("tokenct"),
     pluginServer("comfy"),
     plugin("comfy"),
 {

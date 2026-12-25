@@ -42,14 +42,11 @@ export async function complete(conv: iface.Conversation) {
     const turns: iface.ToolTurnFunction[] = [];
     for (const nm in KAIL.tools) {
         const tool = KAIL.tools[nm];
-        if (tool.turn)
+        if (tool.turn && tool.enabled)
             turns.push(tool.turn);
     }
 
     while (true) {
-        if (ui.manualMode)
-            break;
-
         const lastMessage = conv.messages[conv.messages.length-1];
         if (!lastMessage)
             break;
@@ -100,6 +97,9 @@ export async function complete(conv: iface.Conversation) {
             lastMessage.role === "user" ||
             lastMessage.role === "tool"
         ) {
+            if (ui.manualMode)
+                break;
+
             // Need assistant completion
             if (!await completeAssistant(conv))
                 break;

@@ -3273,12 +3273,10 @@ async function complete(conv) {
     const turns = [];
     for (const nm in KAIL.tools) {
         const tool = KAIL.tools[nm];
-        if (tool.turn)
+        if (tool.turn && tool.enabled)
             turns.push(tool.turn);
     }
     while (true) {
-        if (manualMode)
-            break;
         const lastMessage = conv.messages[conv.messages.length - 1];
         if (!lastMessage)
             break;
@@ -3318,6 +3316,8 @@ async function complete(conv) {
         }
         if (lastMessage.role === "user" ||
             lastMessage.role === "tool") {
+            if (manualMode)
+                break;
             // Need assistant completion
             if (!await completeAssistant(conv))
                 break;

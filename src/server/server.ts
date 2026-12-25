@@ -181,6 +181,7 @@ server.on("request", async (req, res) => {
         if (parts.length < 3 || !tools[parts[2]]) {
             res.writeHead(404);
             res.end("Tool not found");
+            return;
         }
 
         req.url = `/${parts.slice(3).join("/")}`;
