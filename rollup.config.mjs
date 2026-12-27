@@ -84,8 +84,6 @@ export default [{
     plugins
 },
     plugin("tokenct"),
-    pluginServer("comfy"),
-    plugin("comfy"),
 {
     input: "src/plugins/mcp_server.ts",
     external: [
