@@ -35,6 +35,37 @@ ui.inputAttachBtn.onchange = (_: Event) => {
     ui.inputAttachBtn.value = "";
 };
 
+ui.inputMessage.onpaste = ev => {
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+
+    let p = <Promise<unknown>> Promise.all([]);
+
+    for (const item of items) {
+        if (
+            item.type.startsWith("image/") ||
+            item.type.startsWith("audio/") ||
+            item.type.startsWith("video/")
+        ) {
+            ev.preventDefault();
+            const file = item.getAsFile()!;
+            p = p.then(() => {
+                const rdr = new FileReader();
+                const ret = new Promise<unknown>(res => {
+                    rdr.onload = () => {
+                        attachments.push(<string> rdr.result);
+                        res(null);
+                    };
+                });
+                rdr.readAsDataURL(file);
+                return ret;
+            });
+        }
+    }
+
+    p.then(renderAttachments);
+};
+
 /**
  * Render the attachment thumbnails in the input area.
  */

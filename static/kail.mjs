@@ -3897,6 +3897,33 @@ inputAttachBtn.onchange = (_) => {
     }
     inputAttachBtn.value = "";
 };
+inputMessage.onpaste = ev => {
+    var _a;
+    const items = (_a = ev.clipboardData) === null || _a === void 0 ? void 0 : _a.items;
+    if (!items)
+        return;
+    let p = Promise.all([]);
+    for (const item of items) {
+        if (item.type.startsWith("image/") ||
+            item.type.startsWith("audio/") ||
+            item.type.startsWith("video/")) {
+            ev.preventDefault();
+            const file = item.getAsFile();
+            p = p.then(() => {
+                const rdr = new FileReader();
+                const ret = new Promise(res => {
+                    rdr.onload = () => {
+                        attachments.push(rdr.result);
+                        res(null);
+                    };
+                });
+                rdr.readAsDataURL(file);
+                return ret;
+            });
+        }
+    }
+    p.then(renderAttachments);
+};
 /**
  * Render the attachment thumbnails in the input area.
  */
