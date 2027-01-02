@@ -169,7 +169,6 @@ async function contextSize(msg) {
         })
     });
     const ret = await f.json();
-    console.log(ret);
     return ret.input_tokens || 0;
 }
 /**
@@ -229,12 +228,15 @@ async function turn(conv) {
         if (turnTools <= 0) {
             if (report) {
                 // Add our meta message
-                conv.messages.splice(idx + 1, 0, {
+                const meta = {
                     role: (msg.role === "tool") ? "user" : msg.role,
                     kail_hidden: true,
                     _meta: { tokens: { report: true } },
                     content: `### TOKENS\n${turnTotal} this turn.\n${total} total.`
-                });
+                };
+                conv.messages.splice(idx + 1, 0, meta);
+                if (KAIL.cliConfig)
+                    console.log(meta.content);
                 changed = true;
             }
             turnTotal = 0;

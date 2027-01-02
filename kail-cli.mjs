@@ -573,8 +573,10 @@ Options:
     -m|--model <model name>
     -p|--prompt-file <prompt file>
     -P|--prompt <prompt>
+    -t|--list-tools
 `);
 }
+let mode = "ai";
 let configFile = null;
 let cmdLineModel = null;
 let convFile = null;
@@ -599,6 +601,10 @@ for (let ai = 2; ai < process.argv.length; ai++) {
             case "-P":
             case "--prompt":
                 prompt = process.argv[++ai];
+                break;
+            case "-t":
+            case "--list-tools":
+                mode = "tools-list";
                 break;
             case "-h":
             case "--help":
@@ -675,6 +681,11 @@ KAIL.model = config.model;
         }
     }
 }
+if (mode === "tools-list") {
+    // We were only asked to list the tools
+    console.log(JSON.stringify(Object.keys(KAIL.tools)));
+    process.exit(0);
+}
 /**
  * Perform completion steps on this conversation. What exactly constitutes
  * completion steps depends on the conversation, but generally, a user message
@@ -682,8 +693,29 @@ KAIL.model = config.model;
  * @param conv  Conversation to complete
  */
 async function complete(conv) {
+    const turns = [];
+    for (const nm in KAIL.tools) {
+        const tool = KAIL.tools[nm];
+        if (tool.turn && tool.enabled)
+            turns.push(tool.turn);
+    }
     while (true) {
         const lastMessage = conv.messages[conv.messages.length - 1];
+        // Check any turn tools
+        {
+            let redo = false;
+            for (const turn of turns) {
+                const res = await turn(conv);
+                if (res) {
+                    if (res.redoTurn) {
+                        redo = true;
+                        break;
+                    }
+                }
+            }
+            if (redo)
+                continue;
+        }
         // Collect tool calls
         let toolCalls = null;
         if (lastMessage.role === "assistant") {
@@ -820,6 +852,7 @@ async function completeAssistant(conv) {
                 description: x.schema.function.description,
                 input_schema: x.schema.function.parameters
             }));
+            req.max_tokens = 1024 * 1024 * 1024;
         }
         else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
@@ -951,8 +984,10 @@ async function completeAssistant(conv) {
                         const lastPart = msg.content[contentPartIdx - 1];
                         if (lastPart.type === "thinking")
                             process.stdout.write("\n</think>\n");
+                        else if (lastPart.type === "text")
+                            process.stdout.write("\n");
                         else if (lastPart.type === "tool_use")
-                            process.stdout.write(")\n</tool>\n");
+                            process.stdout.write("\n</tool>\n");
                     }
                     if (contentPartNew && contentPart && contentPart.type === "thinking")
                         process.stdout.write("<think>\n");
@@ -1025,7 +1060,7 @@ async function completeAssistant(conv) {
                                 }
                                 if (delta.content.input) {
                                     if (!tc.input)
-                                        process.stdout.write("(");
+                                        process.stdout.write(" ");
                                     process.stdout.write(delta.content.input);
                                     tc.input += delta.content.input;
                                 }

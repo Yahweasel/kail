@@ -32,9 +32,11 @@ Options:
     -m|--model <model name>
     -p|--prompt-file <prompt file>
     -P|--prompt <prompt>
+    -t|--list-tools
 `);
 }
 
+let mode: "ai" | "tools-list" = "ai";
 let configFile: string | null = null;
 let cmdLineModel: string | null = null;
 let convFile: string | null = null;
@@ -64,6 +66,11 @@ for (let ai = 2; ai < process.argv.length; ai++) {
                 prompt = process.argv[++ai];
                 break;
 
+            case "-t":
+            case "--list-tools":
+                mode = "tools-list";
+                break;
+
             case "-h":
             case "--help":
                 usage();
@@ -84,8 +91,45 @@ for (let ai = 2; ai < process.argv.length; ai++) {
     }
 }
 
+interface Config {
+    /**
+     * Model to run.
+     */
+    model: string;
+
+    /**
+     * KAIL host to connect to.
+     */
+    host?: string;
+
+    /**
+     * API to use.
+     */
+    api?: iface.AIAPI;
+
+    /**
+     * Additional request parameters to send with every request.
+     */
+    reqParams?: any;
+
+    /**
+     * Whitelist of tools to enable. By default, all tools are enabled.
+     */
+    whitelist?: string[];
+
+    /**
+     * Blacklist of tools to disable.
+     */
+    blacklist?: string[];
+
+    /**
+     * Whether to use billion-context.
+     */
+    bili?: boolean;
+}
+
 // Try to get our configuration
-let config = <any> {};
+let config: Config = <any> {};
 if (configFile) {
     config = JSON.parse(await fs.readFile(configFile, "utf8"));
 } else {
@@ -147,6 +191,12 @@ KAIL.model = config.model;
     }
 }
 
+if (mode === "tools-list") {
+    // We were only asked to list the tools
+    console.log(JSON.stringify(Object.keys(KAIL.tools)));
+    process.exit(0);
+}
+
 
 /**
  * Perform completion steps on this conversation. What exactly constitutes
@@ -155,8 +205,31 @@ KAIL.model = config.model;
  * @param conv  Conversation to complete
  */
 export async function complete(conv: iface.Conversation) {
+    const turns: iface.ToolTurnFunction[] = [];
+    for (const nm in KAIL.tools) {
+        const tool = KAIL.tools[nm];
+        if (tool.turn && tool.enabled)
+            turns.push(tool.turn);
+    }
+
     while (true) {
         const lastMessage = conv.messages[conv.messages.length-1];
+
+        // Check any turn tools
+        {
+            let redo = false;
+            for (const turn of turns) {
+                const res = await turn(conv);
+                if (res) {
+                    if (res.redoTurn) {
+                        redo = true;
+                        break;
+                    }
+                }
+            }
+            if (redo)
+                continue;
+        }
 
         // Collect tool calls
         let toolCalls: (iface.FunctionCall | iface.MessageContentTool)[] | null = null;
@@ -314,6 +387,7 @@ async function completeAssistant(conv: iface.Conversation) {
                     description: x.schema.function.description,
                     input_schema: x.schema.function.parameters
                 }));
+            req.max_tokens = 1024*1024*1024;
         } else if (api === "openai") {
             req.tools = Object.values(KAIL.tools)
                 .filter(x => x.function && x.enabled)
@@ -456,8 +530,10 @@ async function completeAssistant(conv: iface.Conversation) {
                         (<iface.MessageContent[]> msg.content)[contentPartIdx-1];
                     if (lastPart.type === "thinking")
                         process.stdout.write("\n</think>\n");
+                    else if (lastPart.type === "text")
+                        process.stdout.write("\n");
                     else if (lastPart.type === "tool_use")
-                        process.stdout.write(")\n</tool>\n");
+                        process.stdout.write("\n</tool>\n");
                 }
                 if (contentPartNew && contentPart && contentPart.type === "thinking")
                     process.stdout.write("<think>\n");
@@ -540,7 +616,7 @@ async function completeAssistant(conv: iface.Conversation) {
                         }
                         if (delta.content.input) {
                             if (!tc.input)
-                                process.stdout.write("(");
+                                process.stdout.write(" ");
                             process.stdout.write(delta.content.input);
                             tc.input += delta.content.input;
                         }
